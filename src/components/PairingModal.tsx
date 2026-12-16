@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, X } from 'lucide-react';
-import { usePublicOrigin } from '../hooks/usePublicOrigin';
+import { useLanInfo, usePublicOrigin } from '../hooks/usePublicOrigin';
 
 interface PairingModalProps {
   roomCode: string;
@@ -21,6 +21,11 @@ export function PairingModal({ roomCode, targetRole, onClose }: PairingModalProp
 
   const publicOrigin = usePublicOrigin();
   const shareUrl = `${publicOrigin}/?room=${roomCode}&role=${targetRole}`;
+  const lanInfo = useLanInfo();
+  const roomPath = `/?room=${roomCode}&role=${targetRole}`;
+  // Other addresses of the board (e.g. Wi-Fi and cable) and the HTTPS address for the live camera.
+  const otherUrls = (lanInfo?.lanUrls ?? []).filter((url) => url !== publicOrigin).map((url) => url + roomPath);
+  const secureUrl = lanInfo?.httpsUrls[0] ? lanInfo.httpsUrls[0] + roomPath : null;
 
   useEffect(() => {
     let active = true;
@@ -114,6 +119,29 @@ export function PairingModal({ roomCode, targetRole, onClose }: PairingModalProp
             <span>{copied ? 'Kopyalandı' : 'Kopyala'}</span>
           </button>
         </div>
+
+        {targetRole === 'tablet' && (otherUrls.length > 0 || secureUrl) && (
+          <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 space-y-2">
+            {otherUrls.length > 0 && (
+              <div>
+                <div className="font-medium text-slate-700">QR açılmazsa tabletin Safari'sinde şunu deneyin:</div>
+                {otherUrls.map((url) => (
+                  <div key={url} className="mt-1 font-mono-tabular break-all text-slate-800">
+                    {url}
+                  </div>
+                ))}
+              </div>
+            )}
+            {secureUrl && (
+              <div>
+                <div className="font-medium text-slate-700">
+                  Canlı belge kamerası için güvenli adres (uyarı çıkarsa &ldquo;Ayrıntıları Göster &gt; bu web sitesini ziyaret et&rdquo;):
+                </div>
+                <div className="mt-1 font-mono-tabular break-all text-slate-800">{secureUrl}</div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

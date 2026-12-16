@@ -9,3 +9,7 @@ coverage/
 
 # Kalıcı oda ve dosya verisi (TAHTA_DATA_DIR)
 data/
+
+# Masaüstü paketi (npm run desktop:dist)
+electron-app/
+release/

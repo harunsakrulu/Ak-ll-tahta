@@ -1,0 +1,12 @@
+TahtaBağ — Pardus ETAP tahtası için kurulum (yönetici şifresi gerekmez)
+
+1. Bu klasördeki "kur.sh" dosyasının bulunduğu klasörde sağ tıklayıp "Terminalde Aç" deyin.
+2. Terminale şunu yazıp Enter'a basın:   sh kur.sh
+3. Masaüstünde ya da Uygulamalar menüsünde çıkan TahtaBağ simgesine dokunun.
+
+Tahta açıldığında ekranda bir QR kod, 6 haneli oda kodu ve tahtanın adresi görünür.
+Tablet (iPad) tahtayla aynı Wi-Fi'ye bağlıyken Kamera uygulamasıyla QR kodu okutun
+ya da Safari'ye ekrandaki adresi yazın (ör. 192.168.1.20:3000).
+
+Kısayollar: F11 tam ekran, F5 yenile, Ctrl+Q kapat.
+Ayrıntılı kılavuz: depodaki docs/PARDUS-ETAP.md
