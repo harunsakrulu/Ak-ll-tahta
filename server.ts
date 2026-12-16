@@ -19,6 +19,12 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// `npm start` passes --prod. Setting NODE_ENV here (instead of `NODE_ENV=production`
+// in package.json) keeps the start script working on Windows as well as macOS/Linux.
+if (process.argv.includes('--prod')) {
+  process.env.NODE_ENV = 'production';
+}
+
 interface StoredFile {
   id: string;
   name: string;
@@ -747,6 +753,9 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, 'dist');
+    if (!fs.existsSync(path.join(distPath, 'index.html'))) {
+      console.warn('dist/index.html bulunamadı. Önce "npm run build" çalıştırın.');
+    }
     app.use(express.static(distPath));
     app.get('/{*splat}', (_req, res) => {
       const indexFile = path.join(distPath, 'index.html');
