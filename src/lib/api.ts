@@ -52,3 +52,25 @@ export async function resolvePublicOrigin(): Promise<string> {
     return origin;
   }
 }
+
+export interface LanInfo {
+  /** Plain HTTP addresses of this server on the classroom network, best first. */
+  lanUrls: string[];
+  /** HTTPS addresses (self-signed) when the desktop app runs them; needed for the tablet's live camera. */
+  httpsUrls: string[];
+}
+
+/** Network addresses of this server, or null when the page is not opened on the server itself. */
+export async function fetchLanInfo(): Promise<LanInfo | null> {
+  if (!isLocalHostname(window.location.hostname)) return null;
+  try {
+    const response = await fetchWithTimeout('/api/lan-info', {}, 4000);
+    if (!response.ok) return null;
+    const data = (await response.json()) as { lanUrls?: unknown; httpsUrls?: unknown };
+    const strings = (value: unknown) =>
+      Array.isArray(value) ? value.filter((u): u is string => typeof u === 'string') : [];
+    return { lanUrls: strings(data.lanUrls), httpsUrls: strings(data.httpsUrls) };
+  } catch {
+    return null;
+  }
+}

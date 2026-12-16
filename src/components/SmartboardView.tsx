@@ -399,6 +399,17 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
                   görünecektir.
                 </p>
 
+                {publicOrigin !== window.location.origin && (
+                  <div className="mt-4 rounded-xl bg-sky-50 border border-sky-200 px-4 py-3">
+                    <div className="text-xs font-medium text-sky-800">
+                      Tablet tahtayla aynı Wi-Fi'deyken Safari'de bu adresi açın:
+                    </div>
+                    <div className="mt-1 font-mono-tabular text-base font-semibold text-slate-900 break-all">
+                      {publicOrigin.replace(/^https?:\/\//, '')}
+                    </div>
+                  </div>
+                )}
+
                 <div className="mt-5 rounded-xl bg-slate-50 border border-slate-200 px-5 py-3.5 flex items-center justify-between">
                   <span className="text-xs font-medium text-slate-500">Oda Kodu</span>
                   <span className="font-mono-tabular text-3xl font-bold tracking-widest text-slate-900">

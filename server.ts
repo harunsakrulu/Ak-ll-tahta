@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -254,7 +255,7 @@ function flushRoomSync(session: RoomSession): void {
   }
 }
 
-function flushAllRoomsSync(): void {
+export function flushAllRoomsSync(): void {
   for (const session of rooms.values()) {
     flushRoomSync(session);
   }
@@ -546,10 +547,58 @@ function shutdown(signal: string): void {
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 
-async function startServer() {
+export interface StartServerOptions {
+  /** Port to listen on. Defaults to $PORT or 3000. */
+  port?: number;
+  /** When the port is taken, try this many following ports too (desktop app). Default 0. */
+  portSearch?: number;
+  /** Folder with the built frontend (index.html). Defaults to $TAHTA_DIST_DIR or ./dist. */
+  distDir?: string;
+  /**
+   * Optional second, HTTPS listener. Tablets need a secure page for the live camera,
+   * so the desktop app serves the same app over HTTPS with a self-signed certificate.
+   */
+  https?: { key: string; cert: string; port: number; portSearch?: number };
+}
+
+export interface RunningServer {
+  port: number;
+  httpsPort: number | null;
+  close(): Promise<void>;
+}
+
+/** Listens on `port`, or the next free one within `search` ports. */
+function listenWithFallback(srv: http.Server | https.Server, port: number, search: number): Promise<number> {
+  return new Promise((resolve, reject) => {
+    let candidate = port;
+    const tryListen = () => {
+      const onError = (err: NodeJS.ErrnoException) => {
+        srv.off('listening', onListening);
+        if (err.code === 'EADDRINUSE' && candidate < port + search) {
+          candidate += 1;
+          tryListen();
+        } else {
+          reject(err);
+        }
+      };
+      const onListening = () => {
+        srv.off('error', onError);
+        const address = srv.address();
+        resolve(typeof address === 'object' && address ? address.port : candidate);
+      };
+      srv.once('error', onError);
+      srv.once('listening', onListening);
+      srv.listen(candidate, '0.0.0.0');
+    };
+    tryListen();
+  });
+}
+
+export async function startServer(options: StartServerOptions = {}): Promise<RunningServer> {
   const app = express();
   const isProd = process.env.NODE_ENV === 'production';
-  const port = Number(process.env.PORT || 3000);
+  let port = options.port ?? Number(process.env.PORT || 3000);
+  let httpsPort: number | null = null;
 
   // 1-tap instant screenshot receiver for Apple Shortcuts (Kestirmeler) / external Z-Kitap apps
   app.post(
@@ -712,6 +761,7 @@ async function startServer() {
   app.get('/api/lan-info', (_req, res) => {
     const interfaces = os.networkInterfaces();
     const urls: string[] = [];
+    const httpsUrls: string[] = [];
     for (const entries of Object.values(interfaces)) {
       if (!entries) continue;
       for (const info of entries) {
@@ -721,10 +771,11 @@ async function startServer() {
           !info.address.startsWith('169.254.')
         ) {
           urls.push(`http://${info.address}:${port}`);
+          if (httpsPort) httpsUrls.push(`https://${info.address}:${httpsPort}`);
         }
       }
     }
-    res.json({ port, lanUrls: urls });
+    res.json({ port, lanUrls: urls, httpsPort, httpsUrls });
   });
 
   // Check if a room exists and return basic status
@@ -959,14 +1010,21 @@ async function startServer() {
   // Real-time WebSocket server mounted strictly on /ws via manual upgrade routing
   const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
 
-  server.on('upgrade', (request, socket, head) => {
+  const secureServer = options.https
+    ? https.createServer({ key: options.https.key, cert: options.https.cert }, app)
+    : null;
+
+  const handleUpgrade = (request: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
     const pathname = new URL(request.url || '/', 'http://localhost').pathname;
     if (pathname === '/ws') {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });
     }
-  });
+    // Other paths (e.g. Vite's HMR socket in development) are handled by their own listeners.
+  };
+  server.on('upgrade', handleUpgrade);
+  secureServer?.on('upgrade', handleUpgrade);
 
   // Frontend serving (Vite dev middleware in dev, static dist in prod)
   if (!isProd) {
@@ -995,7 +1053,7 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else {
-    const distPath = path.resolve(__dirname, 'dist');
+    const distPath = path.resolve(options.distDir || process.env.TAHTA_DIST_DIR || path.join(__dirname, 'dist'));
     if (!fs.existsSync(path.join(distPath, 'index.html'))) {
       console.warn('dist/index.html bulunamadı. Önce "npm run build" çalıştırın.');
     }
@@ -1529,12 +1587,38 @@ async function startServer() {
     });
   });
 
-  server.listen(port, '0.0.0.0', () => {
-    console.log(`TahtaBağ server running on http://0.0.0.0:${port}`);
-  });
+  port = await listenWithFallback(server, port, options.portSearch ?? 0);
+  console.log(`TahtaBağ server running on http://0.0.0.0:${port}`);
+
+  if (secureServer && options.https) {
+    try {
+      httpsPort = await listenWithFallback(secureServer, options.https.port, options.https.portSearch ?? 0);
+      console.log(`TahtaBağ HTTPS (kamera için) https://0.0.0.0:${httpsPort}`);
+    } catch (err) {
+      // The app still works over plain HTTP; only the tablet's live camera needs HTTPS.
+      console.warn('HTTPS sunucusu başlatılamadı, sadece HTTP kullanılacak:', err);
+      httpsPort = null;
+    }
+  }
+
+  return {
+    port,
+    httpsPort,
+    close: () =>
+      new Promise<void>((resolve) => {
+        for (const client of wss.clients) client.terminate();
+        secureServer?.close();
+        server.close(() => resolve());
+      }),
+  };
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+// Run the server when this file is started directly (`node server.ts`, `tsx server.ts`).
+// The desktop app imports it instead and calls startServer() itself.
+const isDirectRun = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
+if (isDirectRun) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}
