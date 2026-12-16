@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="tr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#0F172A" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="TahtaBağ" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <title>TahtaBağ — Kablosuz Akıllı Tahta ve Tablet Yansıtma</title>
+    <meta name="description" content="Apple tablet ve akıllı tahta arasında kablosuz ekran yansıtma, PDF/Z-Kitap açma ve çevrimdışı Apple Pencil çizim uygulaması." />
+    <meta property="og:title" content="TahtaBağ — Kablosuz Akıllı Tahta ve Tablet Yansıtma" />
+    <meta property="og:description" content="Apple tablet ve akıllı tahta arasında kablosuz ekran yansıtma, PDF/Z-Kitap açma ve çevrimdışı Apple Pencil çizim uygulaması." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body class="bg-[#F4F6F8] text-slate-900 antialiased selection:bg-sky-100 selection:text-sky-900">
+    <div id="root">
+      <div class="min-h-screen flex items-center justify-center p-6">
+        <div id="tb-boot-box" class="text-center max-w-sm">
+          <div class="text-lg font-bold tracking-tight text-slate-900">TahtaBağ</div>
+          <div id="tb-boot-msg" class="mt-1.5 text-sm text-slate-600">Uygulama hazırlanıyor...</div>
+        </div>
+      </div>
+    </div>
+    <script>
+      window.setTimeout(function () {
+        if (window.__TAHTABAG_MOUNTED__) return;
+        var box = document.getElementById('tb-boot-box');
+        if (!box) return;
+        box.textContent = '';
+        var title = document.createElement('div');
+        title.className = 'text-lg font-bold text-slate-900';
+        title.textContent = 'TahtaBağ Yenilenmeye Hazır';
+        var desc = document.createElement('p');
+        desc.className = 'mt-2 mb-4 text-sm text-slate-600';
+        desc.textContent = 'Tarayıcı önbelleği eski sürümde kalmış olabilir. Tek dokunuşla temizleyip açabilirsiniz.';
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'min-h-[44px] px-5 py-2.5 rounded-xl bg-sky-600 text-white text-sm font-semibold';
+        btn.textContent = 'Önbelleği Temizle ve Aç';
+        btn.onclick = function () {
+          var tasks = [];
+          try {
+            if ('caches' in window && window.caches) {
+              tasks.push(window.caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return window.caches.delete(k); })); }));
+            }
+            if ('serviceWorker' in navigator) {
+              tasks.push(navigator.serviceWorker.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); }));
+            }
+          } catch (e) {}
+          Promise.all(tasks).catch(function () {}).finally(function () {
+            window.location.replace('/?v=' + Date.now());
+          });
+        };
+        box.appendChild(title);
+        box.appendChild(desc);
+        box.appendChild(btn);
+      }, 7000);
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

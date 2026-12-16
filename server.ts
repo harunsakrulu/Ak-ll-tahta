@@ -1,0 +1,1236 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import JSZip from 'jszip';
+import { WebSocketServer, WebSocket } from 'ws';
+import type {
+  ClientMessage,
+  ConnectedPeer,
+  RoomDocument,
+  RoomState,
+  ServerMessage,
+  Stroke,
+} from './src/types/sync.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+interface StoredFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  buffer: Buffer;
+  uploadedAt: number;
+}
+
+interface RoomSession {
+  state: RoomState;
+  clients: Map<string, { ws: WebSocket; peer: ConnectedPeer }>;
+  files: Map<string, StoredFile>;
+  totalFileBytes: number;
+  lastActivity: number;
+}
+
+const MAX_UPLOAD_BYTES = 45 * 1024 * 1024; // 45 MB
+const MAX_ROOM_FILE_BYTES = 85 * 1024 * 1024; // 85 MB per room
+const MAX_ROOM_FILES = 150;
+const MAX_ARCHIVE_PAGES = 120;
+const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 60 * 1024 * 1024;
+const MAX_ARCHIVE_SINGLE_IMAGE_BYTES = 8 * 1024 * 1024;
+const ROOM_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+const ALLOWED_MIME_TYPES = new Set([
+  'application/pdf',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+]);
+const ARCHIVE_MIME_TYPES = new Set([
+  'application/zip',
+  'application/x-zip-compressed',
+  'application/epub+zip',
+  'application/vnd.comicbook+zip',
+  'application/octet-stream',
+]);
+const IMAGE_EXT_TO_MIME: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+function sanitizeHttpUrl(raw: string | undefined): string | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  try {
+    const parsed = new URL(withProtocol);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+function storeRoomFile(
+  session: RoomSession,
+  name: string,
+  mimeType: string,
+  buffer: Buffer
+): StoredFile {
+  // Evict oldest files if room file budget would be exceeded
+  while (
+    session.files.size > 0 &&
+    (session.files.size >= MAX_ROOM_FILES ||
+      session.totalFileBytes + buffer.length > MAX_ROOM_FILE_BYTES)
+  ) {
+    const oldestKey = session.files.keys().next().value;
+    if (!oldestKey) break;
+    const evicted = session.files.get(oldestKey);
+    if (evicted) {
+      session.totalFileBytes = Math.max(0, session.totalFileBytes - evicted.buffer.length);
+      session.files.delete(oldestKey);
+    }
+  }
+
+  const fileId = crypto.randomBytes(8).toString('hex');
+  const stored: StoredFile = {
+    id: fileId,
+    name,
+    mimeType,
+    buffer,
+    uploadedAt: Date.now(),
+  };
+  session.files.set(fileId, stored);
+  session.totalFileBytes += buffer.length;
+  return stored;
+}
+
+const rooms = new Map<string, RoomSession>();
+
+function generateRoomCode(): string {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const code = String(crypto.randomInt(100000, 999999));
+    if (!rooms.has(code)) {
+      return code;
+    }
+  }
+  return String(Date.now()).slice(-6);
+}
+
+function normalizeRoomCode(raw: string): string {
+  return raw.replace(/\D/g, '').slice(0, 6);
+}
+
+function createDefaultDocument(): RoomDocument {
+  return {
+    id: 'whiteboard-default',
+    kind: 'whiteboard',
+    name: 'Akıllı Tahta Defteri',
+    pageCount: 1,
+    aspectRatio: 16 / 10,
+  };
+}
+
+function getOrCreateRoom(roomCode: string): RoomSession {
+  const existing = rooms.get(roomCode);
+  if (existing) {
+    existing.lastActivity = Date.now();
+    return existing;
+  }
+
+  const session: RoomSession = {
+    state: {
+      roomCode,
+      document: createDefaultDocument(),
+      currentPage: 1,
+      background: 'white',
+      strokesByPage: { 1: [] },
+      viewport: { zoom: 1, panX: 0, panY: 0, locked: true },
+      boardCanDraw: false,
+      peers: [],
+      screenShareActive: false,
+      screenShareSenderId: null,
+      screenShareMode: null,
+    },
+    clients: new Map(),
+    files: new Map(),
+    totalFileBytes: 0,
+    lastActivity: Date.now(),
+  };
+
+  rooms.set(roomCode, session);
+  return session;
+}
+
+function syncPeersList(session: RoomSession): ConnectedPeer[] {
+  const peers = Array.from(session.clients.values()).map((entry) => entry.peer);
+  session.state.peers = peers;
+  return peers;
+}
+
+function sendJson(ws: WebSocket, msg: ServerMessage): void {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+function broadcast(
+  session: RoomSession,
+  msg: ServerMessage,
+  excludeClientId?: string
+): void {
+  const payload = JSON.stringify(msg);
+  for (const [id, client] of session.clients.entries()) {
+    if (excludeClientId && id === excludeClientId) continue;
+    if (client.ws.readyState === WebSocket.OPEN) {
+      client.ws.send(payload);
+    }
+  }
+}
+
+function sanitizeFileName(raw: string): string {
+  const cleaned = raw.replace(/[^\p{L}\p{N}._\- ]/gu, '').trim();
+  return cleaned.slice(0, 120) || 'belge';
+}
+
+const MAX_QUICK_SNAP_BYTES = 16 * 1024 * 1024;
+const snapRateMap = new Map<string, { count: number; windowStart: number }>();
+
+function checkSnapRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const entry = snapRateMap.get(ip);
+  if (!entry || now - entry.windowStart > 60_000) {
+    snapRateMap.set(ip, { count: 1, windowStart: now });
+    return true;
+  }
+  if (entry.count >= 40) return false;
+  entry.count += 1;
+  return true;
+}
+
+function detectImageMeta(buf: Buffer): { mime: string; aspectRatio: number } | null {
+  if (buf.length < 16) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a &&
+    buf.length >= 24
+  ) {
+    const w = buf.readUInt32BE(16);
+    const h = buf.readUInt32BE(20);
+    return {
+      mime: 'image/png',
+      aspectRatio: w > 0 && h > 0 ? w / h : 4 / 3,
+    };
+  }
+
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    let offset = 2;
+    let aspectRatio = 4 / 3;
+    while (offset + 8 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      const marker = buf[offset + 1];
+      if (marker === 0xd9 || marker === 0xda) break;
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) {
+        offset += 2;
+        continue;
+      }
+      const segLen = buf.readUInt16BE(offset + 2);
+      if (segLen < 2 || offset + 2 + segLen > buf.length) break;
+      if (
+        (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) &&
+        offset + 9 <= buf.length
+      ) {
+        const h = buf.readUInt16BE(offset + 5);
+        const w = buf.readUInt16BE(offset + 7);
+        if (w > 0 && h > 0) {
+          aspectRatio = w / h;
+        }
+        break;
+      }
+      offset += 2 + segLen;
+    }
+    return { mime: 'image/jpeg', aspectRatio };
+  }
+
+  // WEBP: RIFF....WEBP
+  if (
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { mime: 'image/webp', aspectRatio: 4 / 3 };
+  }
+
+  return null;
+}
+
+function extractImageFromMultipart(raw: Buffer, contentType: string): Buffer | null {
+  const match = contentType.match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  if (!match) return null;
+  const boundary = match[1] || match[2];
+  if (!boundary) return null;
+
+  const boundaryBuf = Buffer.from(`--${boundary}`);
+  const headerSep = Buffer.from('\r\n\r\n');
+  let pos = raw.indexOf(boundaryBuf);
+
+  while (pos !== -1) {
+    const partStart = pos + boundaryBuf.length;
+    const nextPos = raw.indexOf(boundaryBuf, partStart);
+    if (nextPos === -1) break;
+
+    const headerEnd = raw.indexOf(headerSep, partStart);
+    if (headerEnd !== -1 && headerEnd < nextPos) {
+      let bodyStart = headerEnd + headerSep.length;
+      let bodyEnd = nextPos;
+      // Trim trailing CRLF before next boundary
+      if (bodyEnd >= 2 && raw[bodyEnd - 2] === 0x0d && raw[bodyEnd - 1] === 0x0a) {
+        bodyEnd -= 2;
+      }
+      if (bodyEnd > bodyStart) {
+        const slice = raw.subarray(bodyStart, bodyEnd);
+        if (detectImageMeta(slice)) {
+          return Buffer.from(slice);
+        }
+      }
+    }
+    pos = nextPos;
+  }
+  return null;
+}
+
+// Periodic cleanup of inactive rooms to keep memory bounded
+setInterval(() => {
+  const now = Date.now();
+  for (const [code, session] of rooms.entries()) {
+    if (session.clients.size === 0 && now - session.lastActivity > ROOM_TTL_MS) {
+      rooms.delete(code);
+    }
+  }
+}, 15 * 60 * 1000).unref();
+
+async function startServer() {
+  const app = express();
+  const isProd = process.env.NODE_ENV === 'production';
+  const port = Number(process.env.PORT || 3000);
+
+  // 1-tap instant screenshot receiver for Apple Shortcuts (Kestirmeler) / external Z-Kitap apps
+  app.post(
+    '/api/rooms/:code/quick-snap',
+    express.raw({ type: () => true, limit: MAX_QUICK_SNAP_BYTES }),
+    (req, res) => {
+      const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
+        .split(',')[0]
+        .trim();
+      if (!checkSnapRateLimit(ip)) {
+        res.status(429).json({ error: 'Çok fazla istek gönderildi. Lütfen birkaç saniye bekleyin.' });
+        return;
+      }
+
+      const code = normalizeRoomCode(req.params.code || '');
+      if (code.length !== 6) {
+        res.status(400).json({ error: 'Geçersiz 6 haneli oda kodu.' });
+        return;
+      }
+
+      const rawBody = req.body;
+      if (!Buffer.isBuffer(rawBody) || rawBody.length === 0) {
+        res.status(400).json({ error: 'Boş görsel gönderildi.' });
+        return;
+      }
+
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      let imageBuffer: Buffer | null = null;
+
+      if (detectImageMeta(rawBody)) {
+        imageBuffer = rawBody;
+      } else if (ct.includes('multipart/form-data')) {
+        imageBuffer = extractImageFromMultipart(rawBody, ct);
+      } else if (ct.includes('application/json') || rawBody[0] === 0x7b) {
+        try {
+          const parsed = JSON.parse(rawBody.toString('utf8')) as {
+            image?: string;
+            file?: string;
+          };
+          const b64Raw = parsed.image || parsed.file || '';
+          const cleaned = b64Raw.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').trim();
+          if (cleaned) {
+            const decoded = Buffer.from(cleaned, 'base64');
+            if (detectImageMeta(decoded)) {
+              imageBuffer = decoded;
+            }
+          }
+        } catch {
+          imageBuffer = null;
+        }
+      }
+
+      if (!imageBuffer) {
+        res.status(400).json({
+          error:
+            'Geçerli bir PNG, JPG veya WEBP görseli alınamadı. Kestirmede Gövde İste: Dosya → Ekran Görüntüsü seçin.',
+        });
+        return;
+      }
+
+      const meta = detectImageMeta(imageBuffer);
+      if (!meta) {
+        res.status(400).json({ error: 'Desteklenmeyen görsel biçimi.' });
+        return;
+      }
+
+      const session = getOrCreateRoom(code);
+      const ext = meta.mime === 'image/png' ? 'png' : meta.mime === 'image/webp' ? 'webp' : 'jpg';
+      const stored = storeRoomFile(
+        session,
+        `zkitap-aktarim-${Date.now()}.${ext}`,
+        meta.mime,
+        imageBuffer
+      );
+      const pageUrl = `/api/rooms/${code}/file/${stored.id}`;
+      const safeAspect =
+        Number.isFinite(meta.aspectRatio) && meta.aspectRatio > 0.2 && meta.aspectRatio < 5
+          ? meta.aspectRatio
+          : 4 / 3;
+
+      const currentDoc = session.state.document;
+      if (currentDoc.kind === 'gallery' && Array.isArray(currentDoc.pageUrls)) {
+        if (currentDoc.pageUrls.length < MAX_ARCHIVE_PAGES) {
+          const nextUrls = [...currentDoc.pageUrls, pageUrl];
+          const nextPage = nextUrls.length;
+          session.state.document = {
+            ...currentDoc,
+            pageCount: nextPage,
+            pageUrls: nextUrls,
+            aspectRatio: safeAspect,
+            pageAspectRatios: {
+              ...(currentDoc.pageAspectRatios || {}),
+              [nextPage]: safeAspect,
+            },
+          };
+          session.state.currentPage = nextPage;
+          session.state.strokesByPage[nextPage] = [];
+        }
+      } else {
+        session.state.document = {
+          id: `quick-snap-${Date.now()}`,
+          kind: 'gallery',
+          name: 'Z-Kitap Anlık Aktarım',
+          pageCount: 1,
+          pageUrls: [pageUrl],
+          aspectRatio: safeAspect,
+          pageAspectRatios: { 1: safeAspect },
+        };
+        session.state.currentPage = 1;
+        session.state.strokesByPage = { 1: [] };
+      }
+
+      session.state.viewport = {
+        ...session.state.viewport,
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+      };
+      session.lastActivity = Date.now();
+
+      broadcast(session, {
+        type: 'doc:updated',
+        document: session.state.document,
+        currentPage: session.state.currentPage,
+        strokesByPage: session.state.strokesByPage,
+        senderId: 'quick-snap',
+      });
+      broadcast(session, {
+        type: 'viewport:update',
+        viewport: session.state.viewport,
+        senderId: 'quick-snap',
+      });
+
+      res.json({
+        ok: true,
+        roomCode: code,
+        page: session.state.currentPage,
+        pageUrl,
+      });
+    }
+  );
+
+  app.use(express.json({ limit: '2mb' }));
+
+  // Create a fresh pairing room
+  app.post('/api/rooms', (_req, res) => {
+    const roomCode = generateRoomCode();
+    getOrCreateRoom(roomCode);
+    res.json({ roomCode });
+  });
+
+  // Return local LAN URLs when self-hosted on a classroom smartboard PC without internet
+  app.get('/api/lan-info', (_req, res) => {
+    const interfaces = os.networkInterfaces();
+    const urls: string[] = [];
+    for (const entries of Object.values(interfaces)) {
+      if (!entries) continue;
+      for (const info of entries) {
+        if (
+          info.family === 'IPv4' &&
+          !info.internal &&
+          !info.address.startsWith('169.254.')
+        ) {
+          urls.push(`http://${info.address}:${port}`);
+        }
+      }
+    }
+    res.json({ port, lanUrls: urls });
+  });
+
+  // Check if a room exists and return basic status
+  app.get('/api/rooms/:code', (req, res) => {
+    const code = normalizeRoomCode(req.params.code || '');
+    if (code.length !== 6) {
+      res.status(400).json({ error: 'Geçersiz oda kodu.' });
+      return;
+    }
+    const session = rooms.get(code);
+    res.json({
+      exists: Boolean(session),
+      roomCode: code,
+      peerCount: session ? session.clients.size : 0,
+    });
+  });
+
+  // Upload a PDF book or image page to a room
+  app.post(
+    '/api/rooms/:code/upload',
+    express.raw({
+      type: (req) => {
+        const ct = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+        return ALLOWED_MIME_TYPES.has(ct);
+      },
+      limit: MAX_UPLOAD_BYTES,
+    }),
+    (req, res) => {
+      const code = normalizeRoomCode(req.params.code || '');
+      if (code.length !== 6) {
+        res.status(400).json({ error: 'Geçersiz oda kodu.' });
+        return;
+      }
+
+      const contentType = (req.headers['content-type'] || '')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+
+      if (!ALLOWED_MIME_TYPES.has(contentType)) {
+        res.status(415).json({
+          error: 'Sadece PDF, PNG, JPG veya WEBP dosyaları desteklenir.',
+        });
+        return;
+      }
+
+      const bodyBuffer = req.body;
+      if (!Buffer.isBuffer(bodyBuffer) || bodyBuffer.length === 0) {
+        res.status(400).json({ error: 'Boş dosya gönderildi.' });
+        return;
+      }
+
+      const session = getOrCreateRoom(code);
+      const rawNameHeader = req.headers['x-file-name'];
+      let decodedName = 'belge';
+      if (typeof rawNameHeader === 'string') {
+        try {
+          decodedName = decodeURIComponent(rawNameHeader);
+        } catch {
+          decodedName = rawNameHeader;
+        }
+      }
+
+      const fileName = sanitizeFileName(decodedName);
+      const stored = storeRoomFile(session, fileName, contentType, bodyBuffer);
+      session.lastActivity = Date.now();
+
+      const fileUrl = `/api/rooms/${code}/file/${stored.id}`;
+      res.json({
+        fileId: stored.id,
+        fileUrl,
+        fileName,
+        mimeType: contentType,
+        size: bodyBuffer.length,
+      });
+    }
+  );
+
+  // Upload and safely unpack a Z-Kitap / EPUB / CBZ / ZIP archive of book pages
+  app.post(
+    '/api/rooms/:code/upload-zbook',
+    express.raw({
+      type: (req) => {
+        const ct = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+        return !ct || ARCHIVE_MIME_TYPES.has(ct);
+      },
+      limit: MAX_UPLOAD_BYTES,
+    }),
+    async (req, res) => {
+      const code = normalizeRoomCode(req.params.code || '');
+      if (code.length !== 6) {
+        res.status(400).json({ error: 'Geçersiz oda kodu.' });
+        return;
+      }
+
+      const bodyBuffer = req.body;
+      if (!Buffer.isBuffer(bodyBuffer) || bodyBuffer.length === 0) {
+        res.status(400).json({ error: 'Boş Z-Kitap arşivi gönderildi.' });
+        return;
+      }
+
+      const rawNameHeader = req.headers['x-file-name'];
+      let decodedName = 'Z-Kitap';
+      if (typeof rawNameHeader === 'string') {
+        try {
+          decodedName = decodeURIComponent(rawNameHeader);
+        } catch {
+          decodedName = rawNameHeader;
+        }
+      }
+      const archiveName = sanitizeFileName(decodedName).replace(/\.(zip|cbz|epub)$/i, '') || 'Z-Kitap';
+
+      try {
+        const zip = await JSZip.loadAsync(bodyBuffer);
+        const imageEntries: Array<{ name: string; mime: string; entry: JSZip.JSZipObject }> = [];
+
+        for (const [entryPath, entry] of Object.entries(zip.files)) {
+          if (entry.dir) continue;
+          const baseName = path.posix.basename(entryPath);
+          if (
+            entryPath.includes('__MACOSX/') ||
+            baseName.startsWith('.') ||
+            entryPath.includes('..')
+          ) {
+            continue;
+          }
+          const ext = path.posix.extname(baseName).toLowerCase();
+          const mime = IMAGE_EXT_TO_MIME[ext];
+          if (!mime) continue;
+          imageEntries.push({ name: entryPath, mime, entry });
+        }
+
+        if (imageEntries.length === 0) {
+          res.status(400).json({
+            error:
+              'Bu pakette sayfa görseli bulunamadı. Görsel sayfalı ZIP/EPUB/CBZ arşivi, PDF veya çoklu ekran görüntüsü yükleyebilirsiniz.',
+          });
+          return;
+        }
+
+        // Natural numeric ordering (sayfa2.jpg before sayfa10.jpg)
+        imageEntries.sort((a, b) =>
+          a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })
+        );
+
+        const limited = imageEntries.slice(0, MAX_ARCHIVE_PAGES);
+        const session = getOrCreateRoom(code);
+        const pageUrls: string[] = [];
+        let totalExtractedBytes = 0;
+
+        for (let i = 0; i < limited.length; i++) {
+          const item = limited[i];
+          const imgBuffer = await item.entry.async('nodebuffer');
+          if (imgBuffer.length === 0 || imgBuffer.length > MAX_ARCHIVE_SINGLE_IMAGE_BYTES) {
+            continue;
+          }
+          totalExtractedBytes += imgBuffer.length;
+          if (totalExtractedBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
+            break;
+          }
+          const stored = storeRoomFile(
+            session,
+            `${archiveName}-s${i + 1}`,
+            item.mime,
+            imgBuffer
+          );
+          pageUrls.push(`/api/rooms/${code}/file/${stored.id}`);
+        }
+
+        if (pageUrls.length === 0) {
+          res.status(400).json({ error: 'Paketten uygun boyutta sayfa çıkarılamadı.' });
+          return;
+        }
+
+        session.lastActivity = Date.now();
+        res.json({
+          bookName: archiveName,
+          pageCount: pageUrls.length,
+          pageUrls,
+        });
+      } catch {
+        res.status(400).json({
+          error:
+            'Z-Kitap paketi okunamadı. Geçerli bir ZIP, EPUB veya CBZ dosyası seçtiğinizden emin olun.',
+        });
+      }
+    }
+  );
+
+  // Serve uploaded room document safely
+  app.get('/api/rooms/:code/file/:fileId', (req, res) => {
+    const code = normalizeRoomCode(req.params.code || '');
+    const fileId = String(req.params.fileId || '').replace(/[^a-f0-9]/gi, '');
+    const session = rooms.get(code);
+    const file = session?.files.get(fileId);
+
+    if (!file) {
+      res.status(404).json({ error: 'Dosya bulunamadı.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Content-Length', String(file.buffer.length));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.send(file.buffer);
+  });
+
+  const server = http.createServer(app);
+
+  // Real-time WebSocket server mounted strictly on /ws via manual upgrade routing
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 5 * 1024 * 1024 });
+
+  server.on('upgrade', (request, socket, head) => {
+    const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+    if (pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+    }
+  });
+
+  // Frontend serving (Vite dev middleware in dev, static dist in prod)
+  if (!isProd) {
+    app.use((req, res, next) => {
+      if (
+        req.path === '/' ||
+        req.path === '/index.html' ||
+        req.path === '/dev-sw.js'
+      ) {
+        res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+        res.setHeader('Pragma', 'no-cache');
+        res.setHeader('Expires', '0');
+      }
+      next();
+    });
+
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: true,
+        hmr: process.env.DISABLE_HMR === 'true' ? false : { server, path: '/__vite_hmr' },
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('/{*splat}', (_req, res) => {
+      const indexFile = path.join(distPath, 'index.html');
+      if (fs.existsSync(indexFile)) {
+        res.sendFile(indexFile);
+      } else {
+        res.status(404).send('Build output not found.');
+      }
+    });
+  }
+
+  wss.on('connection', (ws) => {
+    let activeRoom: RoomSession | null = null;
+    let activeClientId: string | null = null;
+
+    ws.on('message', (raw) => {
+      let msg: ClientMessage;
+      try {
+        msg = JSON.parse(raw.toString()) as ClientMessage;
+      } catch {
+        return;
+      }
+
+      if (msg.type === 'ping') {
+        sendJson(ws, { type: 'pong' });
+        return;
+      }
+
+      if (msg.type === 'join') {
+        const code = normalizeRoomCode(msg.roomCode || '');
+        if (code.length !== 6) {
+          sendJson(ws, { type: 'error', message: 'Oda kodu 6 haneli olmalıdır.' });
+          return;
+        }
+
+        // Leave previous room if rejoining
+        if (activeRoom && activeClientId) {
+          activeRoom.clients.delete(activeClientId);
+          const remaining = syncPeersList(activeRoom);
+          broadcast(activeRoom, { type: 'peers:updated', peers: remaining });
+        }
+
+        const session = getOrCreateRoom(code);
+        activeRoom = session;
+        activeClientId = msg.clientId || crypto.randomBytes(6).toString('hex');
+
+        const peer: ConnectedPeer = {
+          clientId: activeClientId,
+          role: msg.role === 'board' ? 'board' : 'tablet',
+          deviceLabel: (msg.deviceLabel || (msg.role === 'board' ? 'Akıllı Tahta' : 'Apple Tablet')).slice(0, 48),
+          connectedAt: Date.now(),
+        };
+
+        session.clients.set(activeClientId, { ws, peer });
+        session.lastActivity = Date.now();
+        const peers = syncPeersList(session);
+
+        // Send authoritative full state to joining client
+        sendJson(ws, { type: 'room:state', state: session.state });
+        // Notify other peers about updated presence
+        broadcast(session, { type: 'peers:updated', peers }, activeClientId);
+        return;
+      }
+
+      if (!activeRoom || !activeClientId) {
+        return;
+      }
+
+      activeRoom.lastActivity = Date.now();
+
+      switch (msg.type) {
+        case 'stroke:start': {
+          const stroke = msg.stroke;
+          const page = Math.max(1, Math.floor(stroke.page || 1));
+          const list = activeRoom.state.strokesByPage[page] || [];
+          // Idempotent check
+          if (!list.some((s) => s.id === stroke.id)) {
+            const safeStroke: Stroke = {
+              ...stroke,
+              page,
+              authorId: activeClientId,
+              points: Array.isArray(stroke.points) ? stroke.points.slice(0, 2000) : [],
+            };
+            list.push(safeStroke);
+            activeRoom.state.strokesByPage[page] = list;
+            broadcast(
+              activeRoom,
+              { type: 'stroke:start', stroke: safeStroke, senderId: activeClientId },
+              activeClientId
+            );
+          }
+          break;
+        }
+
+        case 'stroke:points': {
+          const page = Math.max(1, Math.floor(msg.page || 1));
+          const list = activeRoom.state.strokesByPage[page];
+          if (list && Array.isArray(msg.points) && msg.points.length > 0) {
+            const target = list.find((s) => s.id === msg.strokeId);
+            if (target) {
+              if (target.tool === 'pen' || target.tool === 'highlighter') {
+                target.points.push(...msg.points);
+              } else {
+                // Shape tools only need start + latest endpoint
+                const first = target.points[0] || msg.points[0];
+                const last = msg.points[msg.points.length - 1];
+                target.points = [first, last];
+              }
+              broadcast(
+                activeRoom,
+                {
+                  type: 'stroke:points',
+                  strokeId: msg.strokeId,
+                  page,
+                  points: msg.points,
+                  senderId: activeClientId,
+                },
+                activeClientId
+              );
+            }
+          }
+          break;
+        }
+
+        case 'stroke:end': {
+          broadcast(
+            activeRoom,
+            {
+              type: 'stroke:end',
+              strokeId: msg.strokeId,
+              page: msg.page,
+              senderId: activeClientId,
+            },
+            activeClientId
+          );
+          break;
+        }
+
+        case 'stroke:delete': {
+          const page = Math.max(1, Math.floor(msg.page || 1));
+          const list = activeRoom.state.strokesByPage[page];
+          if (list) {
+            const next = list.filter((s) => s.id !== msg.strokeId);
+            if (next.length !== list.length) {
+              activeRoom.state.strokesByPage[page] = next;
+              broadcast(
+                activeRoom,
+                {
+                  type: 'stroke:delete',
+                  strokeId: msg.strokeId,
+                  page,
+                  senderId: activeClientId,
+                },
+                activeClientId
+              );
+            }
+          }
+          break;
+        }
+
+        case 'page:replace-strokes': {
+          const page = Math.max(1, Math.floor(msg.page || 1));
+          const safeStrokes = Array.isArray(msg.strokes) ? msg.strokes : [];
+          activeRoom.state.strokesByPage[page] = safeStrokes;
+          broadcast(
+            activeRoom,
+            {
+              type: 'page:replace-strokes',
+              page,
+              strokes: safeStrokes,
+              senderId: activeClientId,
+            },
+            activeClientId
+          );
+          break;
+        }
+
+        case 'page:change': {
+          const maxPage = Math.max(1, activeRoom.state.document.pageCount);
+          const nextPage = Math.min(maxPage, Math.max(1, Math.floor(msg.page || 1)));
+          activeRoom.state.currentPage = nextPage;
+          if (!activeRoom.state.strokesByPage[nextPage]) {
+            activeRoom.state.strokesByPage[nextPage] = [];
+          }
+          broadcast(
+            activeRoom,
+            { type: 'page:change', page: nextPage, senderId: activeClientId },
+            activeClientId
+          );
+          break;
+        }
+
+        case 'page:add': {
+          if (activeRoom.state.document.kind === 'whiteboard') {
+            const nextCount = Math.min(50, activeRoom.state.document.pageCount + 1);
+            activeRoom.state.document = {
+              ...activeRoom.state.document,
+              pageCount: nextCount,
+            };
+            activeRoom.state.currentPage = nextCount;
+            if (!activeRoom.state.strokesByPage[nextCount]) {
+              activeRoom.state.strokesByPage[nextCount] = [];
+            }
+            broadcast(activeRoom, {
+              type: 'doc:updated',
+              document: activeRoom.state.document,
+              currentPage: activeRoom.state.currentPage,
+              strokesByPage: activeRoom.state.strokesByPage,
+              senderId: activeClientId,
+            });
+          }
+          break;
+        }
+
+        case 'bg:change': {
+          activeRoom.state.background = msg.background;
+          broadcast(
+            activeRoom,
+            { type: 'bg:change', background: msg.background, senderId: activeClientId },
+            activeClientId
+          );
+          break;
+        }
+
+        case 'doc:set': {
+          let safeWebUrl: string | undefined;
+          if (msg.document.kind === 'web-zbook') {
+            const validated = sanitizeHttpUrl(msg.document.webUrl);
+            if (!validated) {
+              sendJson(ws, {
+                type: 'error',
+                message: 'Lütfen geçerli bir https:// Z-Kitap bağlantısı girin.',
+              });
+              break;
+            }
+            safeWebUrl = validated;
+          }
+
+          const safePageUrls = Array.isArray(msg.document.pageUrls)
+            ? msg.document.pageUrls
+                .filter((u): u is string => typeof u === 'string' && u.startsWith('/api/rooms/'))
+                .slice(0, MAX_ARCHIVE_PAGES)
+            : undefined;
+
+          const computedCount =
+            msg.document.kind === 'gallery' && safePageUrls && safePageUrls.length > 0
+              ? safePageUrls.length
+              : Math.max(1, Math.min(500, Math.floor(msg.document.pageCount || 1)));
+
+          const nextDoc: RoomDocument = {
+            ...msg.document,
+            name: sanitizeFileName(msg.document.name || 'Belge'),
+            pageCount: computedCount,
+            pageUrls: safePageUrls,
+            webUrl: safeWebUrl,
+            aspectRatio:
+              Number.isFinite(msg.document.aspectRatio) && msg.document.aspectRatio > 0.2
+                ? msg.document.aspectRatio
+                : 4 / 3,
+          };
+          activeRoom.state.document = nextDoc;
+          activeRoom.state.currentPage = 1;
+          activeRoom.state.strokesByPage = { 1: [] };
+          activeRoom.state.viewport = {
+            ...activeRoom.state.viewport,
+            zoom: 1,
+            panX: 0,
+            panY: 0,
+          };
+          broadcast(activeRoom, {
+            type: 'doc:updated',
+            document: activeRoom.state.document,
+            currentPage: 1,
+            strokesByPage: activeRoom.state.strokesByPage,
+            senderId: activeClientId,
+          });
+          broadcast(activeRoom, {
+            type: 'viewport:update',
+            viewport: activeRoom.state.viewport,
+            senderId: activeClientId,
+          });
+          break;
+        }
+
+        case 'doc:append-page': {
+          if (typeof msg.pageUrl !== 'string' || !msg.pageUrl.startsWith('/api/rooms/')) {
+            break;
+          }
+          const currentDoc = activeRoom.state.document;
+          const existingUrls =
+            currentDoc.kind === 'gallery' && Array.isArray(currentDoc.pageUrls)
+              ? currentDoc.pageUrls
+              : currentDoc.kind === 'image' && currentDoc.fileUrl
+                ? [currentDoc.fileUrl]
+                : [];
+
+          const nextUrls = [...existingUrls, msg.pageUrl].slice(0, MAX_ARCHIVE_PAGES);
+          const nextPageNum = nextUrls.length;
+          const nextRatios = { ...(currentDoc.pageAspectRatios || {}) };
+          if (msg.aspectRatio && Number.isFinite(msg.aspectRatio) && msg.aspectRatio > 0.2) {
+            nextRatios[nextPageNum] = msg.aspectRatio;
+          }
+
+          activeRoom.state.document = {
+            id: existingUrls.length > 0 ? currentDoc.id : `zbook-deck-${Date.now()}`,
+            kind: 'gallery',
+            name:
+              existingUrls.length > 0
+                ? currentDoc.name
+                : sanitizeFileName(msg.name || 'Z-Kitap Sayfaları'),
+            pageCount: nextPageNum,
+            pageUrls: nextUrls,
+            aspectRatio: nextRatios[nextPageNum] || currentDoc.aspectRatio || 4 / 3,
+            pageAspectRatios: nextRatios,
+          };
+          activeRoom.state.currentPage = nextPageNum;
+          if (!activeRoom.state.strokesByPage[nextPageNum]) {
+            activeRoom.state.strokesByPage[nextPageNum] = [];
+          }
+          broadcast(activeRoom, {
+            type: 'doc:updated',
+            document: activeRoom.state.document,
+            currentPage: nextPageNum,
+            strokesByPage: activeRoom.state.strokesByPage,
+            senderId: activeClientId,
+          });
+          break;
+        }
+
+        case 'doc:aspect': {
+          if (Number.isFinite(msg.aspectRatio) && msg.aspectRatio > 0.2 && msg.aspectRatio < 5) {
+            const page = Math.max(1, Math.floor(msg.page || 1));
+            const existingMap = activeRoom.state.document.pageAspectRatios || {};
+            activeRoom.state.document = {
+              ...activeRoom.state.document,
+              aspectRatio: page === activeRoom.state.currentPage ? msg.aspectRatio : activeRoom.state.document.aspectRatio,
+              pageAspectRatios: { ...existingMap, [page]: msg.aspectRatio },
+            };
+            broadcast(
+              activeRoom,
+              {
+                type: 'doc:aspect',
+                page,
+                aspectRatio: msg.aspectRatio,
+                senderId: activeClientId,
+              },
+              activeClientId
+            );
+          }
+          break;
+        }
+
+        case 'viewport:update': {
+          activeRoom.state.viewport = {
+            zoom: Math.min(4, Math.max(1, Number(msg.viewport.zoom) || 1)),
+            panX: Number(msg.viewport.panX) || 0,
+            panY: Number(msg.viewport.panY) || 0,
+            locked: Boolean(msg.viewport.locked),
+          };
+          broadcast(
+            activeRoom,
+            {
+              type: 'viewport:update',
+              viewport: activeRoom.state.viewport,
+              senderId: activeClientId,
+            },
+            activeClientId
+          );
+          break;
+        }
+
+        case 'board-draw:toggle': {
+          activeRoom.state.boardCanDraw = Boolean(msg.enabled);
+          broadcast(
+            activeRoom,
+            {
+              type: 'board-draw:toggle',
+              enabled: activeRoom.state.boardCanDraw,
+              senderId: activeClientId,
+            },
+            activeClientId
+          );
+          break;
+        }
+
+        case 'laser:move': {
+          broadcast(
+            activeRoom,
+            {
+              type: 'laser:move',
+              x: msg.x,
+              y: msg.y,
+              page: msg.page,
+              color: msg.color,
+              senderId: activeClientId,
+            },
+            activeClientId
+          );
+          break;
+        }
+
+        case 'laser:end': {
+          broadcast(
+            activeRoom,
+            { type: 'laser:end', senderId: activeClientId },
+            activeClientId
+          );
+          break;
+        }
+
+        case 'rtc:status': {
+          activeRoom.state.screenShareActive = Boolean(msg.active);
+          activeRoom.state.screenShareSenderId = msg.active ? activeClientId : null;
+          activeRoom.state.screenShareMode = msg.active ? msg.mode : null;
+          broadcast(activeRoom, {
+            type: 'rtc:status',
+            active: activeRoom.state.screenShareActive,
+            mode: activeRoom.state.screenShareMode,
+            senderId: activeRoom.state.screenShareSenderId,
+          });
+          break;
+        }
+
+        case 'rtc:request-offer': {
+          const target = activeRoom.clients.get(msg.targetId);
+          if (target) {
+            sendJson(target.ws, {
+              type: 'rtc:request-offer',
+              senderId: activeClientId,
+            });
+          }
+          break;
+        }
+
+        case 'rtc:signal': {
+          const target = activeRoom.clients.get(msg.targetId);
+          if (target) {
+            sendJson(target.ws, {
+              type: 'rtc:signal',
+              senderId: activeClientId,
+              signal: msg.signal,
+            });
+          }
+          break;
+        }
+
+        case 'board:request-share': {
+          broadcast(
+            activeRoom,
+            { type: 'board:request-share', senderId: activeClientId },
+            activeClientId
+          );
+          break;
+        }
+      }
+    });
+
+    ws.on('close', () => {
+      if (activeRoom && activeClientId) {
+        activeRoom.clients.delete(activeClientId);
+        // Stop screen share if sender disconnected
+        if (activeRoom.state.screenShareSenderId === activeClientId) {
+          activeRoom.state.screenShareActive = false;
+          activeRoom.state.screenShareSenderId = null;
+          activeRoom.state.screenShareMode = null;
+          broadcast(activeRoom, {
+            type: 'rtc:status',
+            active: false,
+            mode: null,
+            senderId: null,
+          });
+        }
+        const peers = syncPeersList(activeRoom);
+        broadcast(activeRoom, { type: 'peers:updated', peers });
+      }
+    });
+  });
+
+  server.listen(port, '0.0.0.0', () => {
+    console.log(`TahtaBağ server running on http://0.0.0.0:${port}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

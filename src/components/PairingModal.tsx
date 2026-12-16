@@ -1,0 +1,118 @@
+import { useEffect, useState } from 'react';
+import QRCode from 'qrcode';
+import { Check, Copy, X } from 'lucide-react';
+
+interface PairingModalProps {
+  roomCode: string;
+  targetRole: 'tablet' | 'board';
+  onClose: () => void;
+}
+
+export function formatRoomCode(code: string): string {
+  const clean = code.replace(/\D/g, '').slice(0, 6);
+  if (clean.length <= 3) return clean;
+  return `${clean.slice(0, 3)} ${clean.slice(3)}`;
+}
+
+export function PairingModal({ roomCode, targetRole, onClose }: PairingModalProps) {
+  const [qrUrl, setQrUrl] = useState<string>('');
+  const [copied, setCopied] = useState(false);
+
+  const shareUrl = `${window.location.origin}/?room=${roomCode}&role=${targetRole}`;
+
+  useEffect(() => {
+    let active = true;
+    QRCode.toDataURL(shareUrl, {
+      width: 260,
+      margin: 2,
+      color: { dark: '#0F172A', light: '#FFFFFF' },
+    })
+      .then((url) => {
+        if (active) setQrUrl(url);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [shareUrl]);
+
+  const handleCopy = async () => {
+    try {
+      await navigator.clipboard.writeText(shareUrl);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // Fallback ignored gracefully
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 backdrop-blur-xs p-4"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-xl p-6"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <h2 className="text-lg font-semibold text-slate-900">
+              {targetRole === 'tablet' ? 'Apple Tableti Kablosuz Bağla' : 'Akıllı Tahtayı Bağla'}
+            </h2>
+            <p className="mt-1 text-sm text-slate-600">
+              {targetRole === 'tablet'
+                ? 'iPad kamerasıyla QR kodu okutun veya 6 haneli oda kodunu girin.'
+                : 'Akıllı tahta tarayıcısında bu bağlantıyı açın veya oda kodunu girin.'}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Kapat"
+            className="min-h-[40px] min-w-[40px] rounded-lg flex items-center justify-center text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <div className="mt-5 flex flex-col items-center rounded-xl bg-slate-50 border border-slate-200 p-5">
+          {qrUrl ? (
+            <img
+              src={qrUrl}
+              alt={`Oda ${roomCode} QR kodu`}
+              className="w-48 h-48 rounded-lg bg-white p-2 border border-slate-200"
+            />
+          ) : (
+            <div className="w-48 h-48 rounded-lg bg-white border border-slate-200 flex items-center justify-center text-xs text-slate-400">
+              QR hazırlanıyor...
+            </div>
+          )}
+
+          <div className="mt-4 text-xs font-medium text-slate-500">Oda Bağlantı Kodu</div>
+          <div className="mt-1 font-mono-tabular text-3xl font-semibold tracking-widest text-slate-900">
+            {formatRoomCode(roomCode)}
+          </div>
+        </div>
+
+        <div className="mt-4 flex items-center gap-2">
+          <input
+            type="text"
+            readOnly
+            value={shareUrl}
+            aria-label="Bağlantı adresi"
+            className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs font-mono-tabular text-slate-700 focus:outline-none"
+          />
+          <button
+            type="button"
+            onClick={() => void handleCopy()}
+            className="min-h-[42px] px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors"
+          >
+            {copied ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+            <span>{copied ? 'Kopyalandı' : 'Kopyala'}</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

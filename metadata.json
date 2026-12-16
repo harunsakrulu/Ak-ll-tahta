@@ -1,0 +1,6 @@
+{
+  "name": "TahtaBağ",
+  "description": "Apple tablet ve akıllı tahta arasında kablosuz ekran yansıtma, PDF kitap açma ve gerçek zamanlı Apple Pencil çizim uygulaması.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
