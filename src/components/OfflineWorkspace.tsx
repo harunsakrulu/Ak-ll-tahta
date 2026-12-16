@@ -264,7 +264,8 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
       setCopiedCode(true);
       window.setTimeout(() => setCopiedCode(false), 2000);
     } catch {
-      // Ignore clipboard failures
+      // navigator.clipboard is missing on plain http:// LAN addresses.
+      showTempNotice('Kod otomatik kopyalanamadı. Kutudaki kodu basılı tutup seçerek kopyalayın.');
     }
   };
 

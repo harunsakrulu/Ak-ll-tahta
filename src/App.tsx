@@ -1,10 +1,30 @@
-import { useCallback, useEffect, useState } from 'react';
-import { DualPreviewWorkspace } from './components/DualPreviewWorkspace';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { LandingHub } from './components/LandingHub';
 import { OfflineIndicator } from './components/OfflineIndicator';
-import { OfflineWorkspace } from './components/OfflineWorkspace';
-import { SmartboardView } from './components/SmartboardView';
-import { TabletWorkspace } from './components/TabletWorkspace';
+
+// Each screen is loaded only when it is opened, so the landing page starts faster.
+// The PWA service worker still precaches all of them for offline use.
+const DualPreviewWorkspace = lazy(() =>
+  import('./components/DualPreviewWorkspace').then((m) => ({ default: m.DualPreviewWorkspace }))
+);
+const OfflineWorkspace = lazy(() =>
+  import('./components/OfflineWorkspace').then((m) => ({ default: m.OfflineWorkspace }))
+);
+const SmartboardView = lazy(() =>
+  import('./components/SmartboardView').then((m) => ({ default: m.SmartboardView }))
+);
+const TabletWorkspace = lazy(() =>
+  import('./components/TabletWorkspace').then((m) => ({ default: m.TabletWorkspace }))
+);
+
+function ScreenLoading() {
+  return (
+    <div className="min-h-full flex items-center justify-center text-sm text-slate-500 py-24">
+      Yükleniyor...
+    </div>
+  );
+}
+import { checkRoomExists, fetchWithTimeout } from './lib/api';
 
 type ActiveRoute =
   | { view: 'landing' }
@@ -30,6 +50,9 @@ function readInitialRoute(): ActiveRoute {
   return { view: 'landing' };
 }
 
+const OFFLINE_FALLBACK_NOTICE =
+  'Sunucuya ulaşılamadı, bu yüzden internetsiz moda geçildi. İnternet geri gelince ana sayfadan tekrar oda açabilirsiniz.';
+
 const SAVED_ROOM_KEY = 'tahtabag_saved_room_code';
 
 function loadSavedRoomCode(): string {
@@ -46,6 +69,7 @@ export default function App() {
   const [route, setRoute] = useState<ActiveRoute>(readInitialRoute);
   const [savedRoomCode, setSavedRoomCode] = useState<string>(loadSavedRoomCode);
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const rememberRoomCode = useCallback((code: string) => {
     const clean = code.replace(/\D/g, '').slice(0, 6);
@@ -83,7 +107,7 @@ export default function App() {
   const createRoom = useCallback(async (): Promise<string | null> => {
     setBusy(true);
     try {
-      const response = await fetch('/api/rooms', { method: 'POST' });
+      const response = await fetchWithTimeout('/api/rooms', { method: 'POST' }, 8000);
       if (!response.ok) return null;
       const data = (await response.json()) as { roomCode: string };
       return data.roomCode;
@@ -97,6 +121,7 @@ export default function App() {
   const handleStartBoard = useCallback(async () => {
     const roomCode = await createRoom();
     if (!roomCode) {
+      setNotice(OFFLINE_FALLBACK_NOTICE);
       navigate({ view: 'offline-board' });
       return;
     }
@@ -113,6 +138,7 @@ export default function App() {
   const handleStartTabletNew = useCallback(async () => {
     const roomCode = await createRoom();
     if (!roomCode) {
+      setNotice(OFFLINE_FALLBACK_NOTICE);
       navigate({ view: 'offline-tablet' });
       return;
     }
@@ -122,6 +148,7 @@ export default function App() {
   const handleStartDualPreview = useCallback(async () => {
     const roomCode = await createRoom();
     if (!roomCode) {
+      setNotice(OFFLINE_FALLBACK_NOTICE);
       navigate({ view: 'offline-tablet' });
       return;
     }
@@ -181,6 +208,7 @@ export default function App() {
         onStartBoardWithCode={handleStartBoardWithCode}
         onStartTabletNew={handleStartTabletNew}
         onJoinTablet={handleJoinTablet}
+        checkRoomExists={checkRoomExists}
         onStartDualPreview={handleStartDualPreview}
         onStartOfflineTablet={() => navigate({ view: 'offline-tablet' })}
         onStartOfflineBoard={() => navigate({ view: 'offline-board' })}
@@ -191,7 +219,22 @@ export default function App() {
 
   return (
     <>
-      {content}
+      <Suspense fallback={<ScreenLoading />}>{content}</Suspense>
+      {notice && (
+        <div
+          role="status"
+          className="fixed top-3 left-1/2 -translate-x-1/2 z-[60] max-w-md w-[calc(100%-1.5rem)] rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-sm px-4 py-3 shadow-lg flex items-start gap-3"
+        >
+          <span className="flex-1">{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="shrink-0 font-semibold text-amber-900 hover:text-amber-700"
+          >
+            Tamam
+          </button>
+        </div>
+      )}
       <OfflineIndicator />
     </>
   );

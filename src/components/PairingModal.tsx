@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, X } from 'lucide-react';
+import { usePublicOrigin } from '../hooks/usePublicOrigin';
 
 interface PairingModalProps {
   roomCode: string;
@@ -18,7 +19,8 @@ export function PairingModal({ roomCode, targetRole, onClose }: PairingModalProp
   const [qrUrl, setQrUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
 
-  const shareUrl = `${window.location.origin}/?room=${roomCode}&role=${targetRole}`;
+  const publicOrigin = usePublicOrigin();
+  const shareUrl = `${publicOrigin}/?room=${roomCode}&role=${targetRole}`;
 
   useEffect(() => {
     let active = true;

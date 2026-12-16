@@ -16,6 +16,7 @@ import { useWebRtcMirror } from '../hooks/useWebRtcMirror';
 import type { DrawTool, RtcSignalPayload } from '../types/sync';
 import { formatRoomCode, PairingModal } from './PairingModal';
 import { SynchronizedStage } from './SynchronizedStage';
+import { usePublicOrigin } from '../hooks/usePublicOrigin';
 
 interface SmartboardViewProps {
   roomCode: string;
@@ -54,12 +55,14 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
     screenShareActive: sync.roomState?.screenShareActive ?? false,
     screenShareSenderId: sync.roomState?.screenShareSenderId ?? null,
     sendMessage: sync.sendMessage,
+    connectionStatus: sync.status,
   });
 
   rtcSignalHandlerRef.current = rtc.handleRtcSignal;
   rtcRequestHandlerRef.current = rtc.handleRtcRequestOffer;
 
-  const tabletUrl = `${window.location.origin}/?room=${roomCode}&role=tablet`;
+  const publicOrigin = usePublicOrigin();
+  const tabletUrl = `${publicOrigin}/?room=${roomCode}&role=tablet`;
 
   useEffect(() => {
     let active = true;
