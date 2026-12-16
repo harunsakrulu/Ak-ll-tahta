@@ -51,6 +51,8 @@ type P2PMessage =
 
 const STORAGE_KEY = 'tahtabag_offline_whiteboard_v1';
 const CHUNK_CHAR_SIZE = 16000;
+const LAN_UNREACHABLE_MESSAGE =
+  'Cihazlar birbirini bulamadı. İkisinin de aynı Wi-Fi ağında ya da aynı telefon hotspot’unda olduğundan emin olup yeni kodla tekrar deneyin.';
 
 function createDefaultOfflineState(): OfflineSessionState {
   try {
@@ -178,6 +180,8 @@ export function useOfflineP2P(role: PeerRole) {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const dcRef = useRef<RTCDataChannel | null>(null);
   const stateRef = useRef(state);
+  // Filled in below, once sendBlobOverP2P exists; used when a channel opens.
+  const pushOpenDocumentRef = useRef<(s: OfflineSessionState) => Promise<void>>(async () => {});
   stateRef.current = state;
 
   const undoStackRef = useRef<Record<number, Stroke[][]>>({});
@@ -201,21 +205,25 @@ export function useOfflineP2P(role: PeerRole) {
   }, []);
 
   // Autosave whiteboard strokes locally in localStorage so offline drawings persist
+  // (debounced: serialising every stroke on every pen move made long lessons laggy on iPad)
   useEffect(() => {
     if (state.document.kind !== 'whiteboard') return;
-    try {
-      localStorage.setItem(
-        STORAGE_KEY,
-        JSON.stringify({
-          document: state.document,
-          currentPage: state.currentPage,
-          background: state.background,
-          strokesByPage: state.strokesByPage,
-        })
-      );
-    } catch {
-      // Ignore quota errors
-    }
+    const timer = window.setTimeout(() => {
+      try {
+        localStorage.setItem(
+          STORAGE_KEY,
+          JSON.stringify({
+            document: state.document,
+            currentPage: state.currentPage,
+            background: state.background,
+            strokesByPage: state.strokesByPage,
+          })
+        );
+      } catch {
+        // Ignore quota errors
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
   }, [state]);
 
   // Clear stale laser dot
@@ -402,7 +410,12 @@ export function useOfflineP2P(role: PeerRole) {
                   pageUrls: existingUrls,
                   aspectRatio: t.meta.aspectRatio,
                 },
-                currentPage: t.meta.append ? pageCount : 1,
+                // Keep the page the teacher is on while the remaining pages arrive.
+                currentPage: t.meta.append
+                  ? pageCount
+                  : prev.document.id === t.meta.docId
+                    ? prev.currentPage
+                    : 1,
                 strokesByPage:
                   prev.document.id === t.meta.docId ? prev.strokesByPage : { 1: [] },
               };
@@ -421,11 +434,14 @@ export function useOfflineP2P(role: PeerRole) {
       dc.onopen = () => {
         setP2pStatus('connected');
         setP2pError(null);
-        // Tablet pushes its current whiteboard/sample-book state on connect
+        // Tablet pushes what it currently shows on connect
         if (role === 'tablet') {
           const s = stateRef.current;
           if (s.document.kind === 'whiteboard' || s.document.kind === 'sample-book') {
             dc.send(JSON.stringify({ type: 'full-state', state: s } satisfies P2PMessage));
+          } else {
+            // A PDF or book opened before pairing lives in blob: URLs on this device; send the files.
+            void pushOpenDocumentRef.current(s);
           }
         }
       };
@@ -439,6 +455,9 @@ export function useOfflineP2P(role: PeerRole) {
         if (dcRef.current !== dc) return;
         setP2pStatus('idle');
         dcRef.current = null;
+        // A transfer cut off mid-way would otherwise leave "alınıyor..." on screen forever.
+        incomingTransfersRef.current.clear();
+        setTransferProgress(null);
       };
     },
     [handleIncomingMessage, role]
@@ -454,6 +473,16 @@ export function useOfflineP2P(role: PeerRole) {
     setP2pError(null);
   }, []);
 
+  const watchConnection = useCallback((pc: RTCPeerConnection) => {
+    pc.onconnectionstatechange = () => {
+      if (pcRef.current !== pc) return;
+      if (pc.connectionState === 'failed') {
+        setP2pStatus('error');
+        setP2pError(LAN_UNREACHABLE_MESSAGE);
+      }
+    };
+  }, []);
+
   // Step 1 (Host - usually Smartboard): create local LAN WebRTC offer with zero internet
   const createLocalOffer = useCallback(async () => {
     disconnectP2P();
@@ -462,6 +491,7 @@ export function useOfflineP2P(role: PeerRole) {
     try {
       const pc = new RTCPeerConnection({ iceServers: [] });
       pcRef.current = pc;
+      watchConnection(pc);
       const dc = pc.createDataChannel('tahtabag-offline', { ordered: true });
       attachDataChannel(dc);
 
@@ -481,7 +511,7 @@ export function useOfflineP2P(role: PeerRole) {
       setP2pError('Yerel ağ eşleştirme kodu oluşturulamadı. Tarayıcı WebRTC desteğini kontrol edin.');
       return null;
     }
-  }, [attachDataChannel, disconnectP2P]);
+  }, [attachDataChannel, disconnectP2P, watchConnection]);
 
   // Step 2 (Joiner - usually Tablet): accept Smartboard offer and generate Answer code
   const acceptOfferAndCreateAnswer = useCallback(
@@ -498,6 +528,7 @@ export function useOfflineP2P(role: PeerRole) {
       try {
         const pc = new RTCPeerConnection({ iceServers: [] });
         pcRef.current = pc;
+        watchConnection(pc);
         pc.ondatachannel = (event) => {
           attachDataChannel(event.channel);
         };
@@ -520,7 +551,7 @@ export function useOfflineP2P(role: PeerRole) {
         return null;
       }
     },
-    [attachDataChannel, disconnectP2P]
+    [attachDataChannel, disconnectP2P, watchConnection]
   );
 
   // Step 3 (Host - Smartboard): paste Tablet Answer code to complete direct LAN link
@@ -539,6 +570,13 @@ export function useOfflineP2P(role: PeerRole) {
       setP2pStatus('connecting');
       setP2pError(null);
       await pc.setRemoteDescription(answer);
+      // If the devices can't reach each other, say so instead of "connecting" forever.
+      window.setTimeout(() => {
+        if (pcRef.current === pc && pc.connectionState !== 'connected') {
+          setP2pStatus('error');
+          setP2pError(LAN_UNREACHABLE_MESSAGE);
+        }
+      }, 25000);
       return true;
     } catch {
       setP2pStatus('error');
@@ -608,6 +646,36 @@ export function useOfflineP2P(role: PeerRole) {
     },
     []
   );
+
+  pushOpenDocumentRef.current = async (s: OfflineSessionState) => {
+    const doc = s.document;
+    try {
+      if (doc.kind === 'pdf' && doc.fileUrl) {
+        const blob = await (await fetch(doc.fileUrl)).blob();
+        await sendBlobOverP2P(blob, {
+          docId: doc.id,
+          bookName: doc.name,
+          totalPages: doc.pageCount,
+          aspectRatio: doc.aspectRatio,
+          isPdf: true,
+        });
+      } else if ((doc.kind === 'gallery' || doc.kind === 'image') && (doc.pageUrls?.length || doc.fileUrl)) {
+        const urls = doc.pageUrls?.length ? doc.pageUrls : [doc.fileUrl as string];
+        for (let i = 0; i < urls.length; i++) {
+          const blob = await (await fetch(urls[i])).blob();
+          await sendBlobOverP2P(blob, {
+            docId: doc.id,
+            bookName: doc.name,
+            totalPages: urls.length,
+            aspectRatio: doc.pageAspectRatios?.[i + 1] || doc.aspectRatio,
+            pageIndex: i,
+          });
+        }
+      }
+    } catch {
+      setP2pError('Açık belge tahtaya gönderilemedi. Belgeyi yeniden seçebilirsiniz.');
+    }
+  };
 
   // Local + P2P state mutation methods
   const pushUndo = useCallback((page: number, strokes: Stroke[]) => {

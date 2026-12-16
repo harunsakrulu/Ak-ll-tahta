@@ -19,6 +19,8 @@ interface LandingHubProps {
   onStartBoardWithCode: (roomCode: string) => void;
   onStartTabletNew: () => Promise<void>;
   onJoinTablet: (roomCode: string) => void;
+  /** Resolves false when the code is not in use, null when the server can't be asked. */
+  checkRoomExists?: (roomCode: string) => Promise<boolean | null>;
   onStartDualPreview: () => Promise<void>;
   onStartOfflineTablet: () => void;
   onStartOfflineBoard: () => void;
@@ -31,6 +33,7 @@ export function LandingHub({
   onStartBoardWithCode,
   onStartTabletNew,
   onJoinTablet,
+  checkRoomExists,
   onStartDualPreview,
   onStartOfflineTablet,
   onStartOfflineBoard,
@@ -39,6 +42,7 @@ export function LandingHub({
   const isOnline = useOnlineStatus();
   const [codeInput, setCodeInput] = useState(savedRoomCode);
   const [codeError, setCodeError] = useState<string | null>(null);
+  const [checkingCode, setCheckingCode] = useState(false);
 
   const handleCodeChange = (raw: string) => {
     const digits = raw.replace(/\D/g, '').slice(0, 6);
@@ -46,11 +50,21 @@ export function LandingHub({
     if (codeError) setCodeError(null);
   };
 
-  const handleJoinSubmit = (e: React.FormEvent) => {
+  const handleJoinSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (codeInput.length !== 6) {
       setCodeError('Lütfen akıllı tahtada görünen 6 haneli oda kodunu girin.');
       return;
+    }
+    if (checkRoomExists) {
+      setCheckingCode(true);
+      const exists = await checkRoomExists(codeInput);
+      setCheckingCode(false);
+      // A mistyped code would silently open an empty room the board never sees.
+      if (exists === false) {
+        setCodeError('Bu kodla açık bir oda bulunamadı. Tahtadaki 6 haneli kodu kontrol edin.');
+        return;
+      }
     }
     onJoinTablet(codeInput);
   };
@@ -182,7 +196,7 @@ export function LandingHub({
                       Tahtadaki 6 haneli kodu girerek bağlanın veya yeni oturumu tabletten başlatın.
                     </p>
 
-                    <form onSubmit={handleJoinSubmit} className="mt-4 space-y-2.5">
+                    <form onSubmit={(e) => void handleJoinSubmit(e)} className="mt-4 space-y-2.5">
                       <div className="flex items-center gap-2">
                         <input
                           type="text"
@@ -196,7 +210,7 @@ export function LandingHub({
                         />
                         <button
                           type="submit"
-                          disabled={busy}
+                          disabled={busy || checkingCode}
                           className="min-h-[44px] px-4 rounded-xl bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-sm font-semibold flex items-center justify-center shrink-0 transition-colors"
                           aria-label="Odaya bağlan"
                         >

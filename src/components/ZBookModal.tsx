@@ -10,6 +10,7 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
+import { usePublicOrigin } from '../hooks/usePublicOrigin';
 
 interface ZBookModalProps {
   roomCode: string;
@@ -58,7 +59,8 @@ export function ZBookModal({
   const archiveInputRef = useRef<HTMLInputElement | null>(null);
   const multiImageInputRef = useRef<HTMLInputElement | null>(null);
 
-  const quickSnapUrl = `${window.location.origin}/api/rooms/${roomCode}/quick-snap`;
+  const publicOrigin = usePublicOrigin();
+  const quickSnapUrl = `${publicOrigin}/api/rooms/${roomCode}/quick-snap`;
 
   const handleCopySnapUrl = async () => {
     try {
@@ -66,7 +68,7 @@ export function ZBookModal({
       setCopiedUrl(true);
       window.setTimeout(() => setCopiedUrl(false), 2500);
     } catch {
-      setLocalError('Adres kopyalanamadı; metin kutusundan elle seçip kopyalayabilirsiniz.');
+      setSnapTestFeedback('Adres kopyalanamadı; metin kutusundan elle seçip kopyalayabilirsiniz.');
     }
   };
 
@@ -78,7 +80,10 @@ export function ZBookModal({
       canvas.width = 960;
       canvas.height = 600;
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) {
+        setSnapTestFeedback('Bu tarayıcı test görselini oluşturamadı.');
+        return;
+      }
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, 960, 600);
       ctx.strokeStyle = '#E2E8F0';
@@ -102,9 +107,13 @@ export function ZBookModal({
       const blob = await new Promise<Blob | null>((resolve) =>
         canvas.toBlob((b) => resolve(b), 'image/png')
       );
-      if (!blob) return;
+      if (!blob) {
+        setSnapTestFeedback('Bu tarayıcı test görselini oluşturamadı.');
+        return;
+      }
 
-      const resp = await fetch(quickSnapUrl, {
+      // test=1: the server only checks the image; the open book and its notes stay untouched.
+      const resp = await fetch(`/api/rooms/${roomCode}/quick-snap?test=1`, {
         method: 'POST',
         headers: { 'Content-Type': 'image/png' },
         body: blob,
@@ -114,8 +123,9 @@ export function ZBookModal({
         setSnapTestFeedback(err.error || 'Test gönderimi başarısız oldu.');
         return;
       }
-      setSnapTestFeedback('Başarılı! Test sayfası tahtaya ve tablete anında aktarıldı.');
-      window.setTimeout(() => onClose(), 850);
+      setSnapTestFeedback(
+        'Bağlantı çalışıyor. Kestirmeyi bu adresle kurduğunuzda ekran görüntüleri tahtaya ve tablete düşer.'
+      );
     } catch {
       setSnapTestFeedback('Bağlantı hatası oluştu.');
     } finally {
@@ -291,7 +301,7 @@ export function ZBookModal({
                   <strong>Ekran Görüntüsü</strong> seçin.
                 </div>
                 <div>
-                  <strong className="text-slate-900">4.</strong> <em>(En pratik tetikleme)</em>{' '}
+                  <strong className="text-slate-900">4.</strong> <em>(Sadece iPhone, en pratik tetikleme)</em>{' '}
                   <strong>Ayarlar → Erişilebilirlik → Dokunma → Arkaya Dokun → Çift Dokunma</strong>{' '}
                   altından bu kestirmeyi seçin. Artık Karekök’te sayfayı açıp telefonun arkasına
                   çift tıklamanız yeterli.

@@ -1,10 +1,25 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClientMessage, ConnectedPeer, RtcSignalPayload } from '../types/sync';
+import type { ConnectionStatus } from './useRoomSync';
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-];
+function buildIceServers(): RTCIceServer[] {
+  const servers: RTCIceServer[] = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+  ];
+  // Optional TURN relay for school networks that block direct device-to-device traffic.
+  const turnUrl = import.meta.env.VITE_TURN_URL as string | undefined;
+  if (turnUrl) {
+    servers.push({
+      urls: turnUrl.split(',').map((u) => u.trim()).filter(Boolean),
+      username: import.meta.env.VITE_TURN_USERNAME as string | undefined,
+      credential: import.meta.env.VITE_TURN_CREDENTIAL as string | undefined,
+    });
+  }
+  return servers;
+}
+
+const ICE_SERVERS: RTCIceServer[] = buildIceServers();
 
 interface UseWebRtcMirrorOptions {
   role: 'tablet' | 'board';
@@ -13,6 +28,7 @@ interface UseWebRtcMirrorOptions {
   screenShareActive: boolean;
   screenShareSenderId: string | null;
   sendMessage: (msg: ClientMessage) => void;
+  connectionStatus?: ConnectionStatus;
 }
 
 export function useWebRtcMirror({
@@ -21,6 +37,7 @@ export function useWebRtcMirror({
   screenShareActive,
   screenShareSenderId,
   sendMessage,
+  connectionStatus,
 }: UseWebRtcMirrorOptions) {
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
@@ -38,6 +55,7 @@ export function useWebRtcMirror({
     if (pc) {
       pc.onicecandidate = null;
       pc.ontrack = null;
+      pc.onconnectionstatechange = null;
       pc.close();
       peerConnectionsRef.current.delete(peerId);
     }
@@ -201,6 +219,16 @@ export function useWebRtcMirror({
           }
         };
 
+        // If the link dies, drop the frozen picture so a fresh offer is requested.
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+            if (peerConnectionsRef.current.get(senderId) === pc) {
+              closeConnection(senderId);
+              setRemoteStream(null);
+            }
+          }
+        };
+
         pc.onicecandidate = (event) => {
           if (event.candidate) {
             sendMessageRef.current({
@@ -264,6 +292,19 @@ export function useWebRtcMirror({
       sendMessageRef.current({ type: 'rtc:request-offer', targetId: screenShareSenderId });
     }
   }, [screenShareActive, screenShareSenderId, clientId, remoteStream, closeAllConnections]);
+
+  // After the room connection comes back, the server may have ended our share when the
+  // old connection dropped. Announce it again; viewers whose video still plays keep it,
+  // the others ask for a fresh offer.
+  const previousStatusRef = useRef(connectionStatus);
+  useEffect(() => {
+    const previous = previousStatusRef.current;
+    previousStatusRef.current = connectionStatus;
+    if (connectionStatus !== 'connected' || previous !== 'reconnecting') return;
+    if (localStreamRef.current && activeMode) {
+      sendMessageRef.current({ type: 'rtc:status', active: true, mode: activeMode });
+    }
+  }, [connectionStatus, activeMode]);
 
   // Cleanup on unmount
   useEffect(() => {

@@ -38,6 +38,8 @@ import { formatRoomCode, PairingModal } from './PairingModal';
 import { SynchronizedStage } from './SynchronizedStage';
 import { ZBookModal } from './ZBookModal';
 
+const MAX_DOCUMENT_PAGES = 2000;
+
 interface TabletWorkspaceProps {
   roomCode: string;
   compact?: boolean;
@@ -119,6 +121,7 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
     screenShareActive: sync.roomState?.screenShareActive ?? false,
     screenShareSenderId: sync.roomState?.screenShareSenderId ?? null,
     sendMessage: sync.sendMessage,
+    connectionStatus: sync.status,
   });
 
   rtcSignalHandlerRef.current = rtc.handleRtcSignal;
@@ -503,16 +506,14 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
     (info: { pageCount: number; aspectRatio: number }) => {
       if (!sync.roomState) return;
       const doc = sync.roomState.document;
-      if (doc.kind === 'pdf' && doc.pageCount !== info.pageCount) {
-        sync.setDocument({
-          ...doc,
-          pageCount: info.pageCount,
-          aspectRatio: info.aspectRatio,
-          pageAspectRatios: { ...(doc.pageAspectRatios || {}), [sync.roomState.currentPage]: info.aspectRatio },
-        });
-      } else {
-        sync.updateDocumentAspect(sync.roomState.currentPage, info.aspectRatio);
+      // The server caps documents at 2000 pages; compare against the same cap so we
+      // don't keep re-sending the count for very long PDFs.
+      const pageCount = Math.min(MAX_DOCUMENT_PAGES, info.pageCount);
+      if (doc.kind === 'pdf' && doc.pageCount !== pageCount) {
+        // Only correct the page count: re-setting the document would wipe early annotations.
+        sync.sendMessage({ type: 'doc:pagecount', docId: doc.id, pageCount });
       }
+      sync.updateDocumentAspect(sync.roomState.currentPage, info.aspectRatio);
     },
     [sync]
   );
