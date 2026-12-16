@@ -15,6 +15,7 @@ import type {
   ServerMessage,
   Stroke,
 } from './src/types/sync.ts';
+import { RoomStore, isValidFileId, isValidRoomCode, type PersistedRoom } from './server/persistence.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -29,7 +30,9 @@ interface StoredFile {
   id: string;
   name: string;
   mimeType: string;
-  buffer: Buffer;
+  size: number;
+  /** Kept in memory only when the file could not be written to disk. */
+  buffer?: Buffer;
   uploadedAt: number;
 }
 
@@ -39,6 +42,9 @@ interface RoomSession {
   files: Map<string, StoredFile>;
   totalFileBytes: number;
   lastActivity: number;
+  /** Pending debounced save to disk, if any. */
+  saveTimer: NodeJS.Timeout | null;
+  dirty: boolean;
 }
 
 const MAX_UPLOAD_BYTES = 45 * 1024 * 1024; // 45 MB
@@ -47,7 +53,46 @@ const MAX_ROOM_FILES = 150;
 const MAX_ARCHIVE_PAGES = 120;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 60 * 1024 * 1024;
 const MAX_ARCHIVE_SINGLE_IMAGE_BYTES = 8 * 1024 * 1024;
-const ROOM_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+// Rooms with no connected device are dropped from memory after this long.
+// When persistence is on they stay on disk and are loaded again on next use.
+const ROOM_MEMORY_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
+
+function readPositiveNumberEnv(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+// Where rooms and uploaded files are kept. Override with TAHTA_DATA_DIR.
+const DATA_DIR = path.resolve(process.env.TAHTA_DATA_DIR || path.join(__dirname, 'data'));
+// Rooms unused for this many days are deleted from disk. 0 keeps them forever.
+const ROOM_DISK_TTL_DAYS = readPositiveNumberEnv('TAHTA_ROOM_TTL_DAYS', 7);
+const ROOM_DISK_TTL_MS = ROOM_DISK_TTL_DAYS * 24 * 60 * 60 * 1000;
+// How long to wait after the last change before writing a room to disk.
+const SAVE_DEBOUNCE_MS = 1500;
+
+// WebSocket messages that change what is saved for a room.
+const STATE_CHANGING_MESSAGES = new Set<string>([
+  'stroke:start',
+  'stroke:points',
+  'stroke:delete',
+  'page:replace-strokes',
+  'page:change',
+  'page:add',
+  'bg:change',
+  'doc:set',
+  'doc:append-page',
+  'doc:aspect',
+  'viewport:update',
+  'board-draw:toggle',
+]);
+
+const store: RoomStore | null = (() => {
+  if (process.env.TAHTA_PERSIST === 'false') return null;
+  const candidate = new RoomStore(DATA_DIR);
+  return candidate.init() ? candidate : null;
+})();
 const ALLOWED_MIME_TYPES = new Set([
   'application/pdf',
   'image/png',
@@ -84,12 +129,13 @@ function sanitizeHttpUrl(raw: string | undefined): string | null {
   }
 }
 
-function storeRoomFile(
+async function storeRoomFile(
   session: RoomSession,
   name: string,
   mimeType: string,
   buffer: Buffer
-): StoredFile {
+): Promise<StoredFile> {
+  const roomCode = session.state.roomCode;
   // Evict oldest files if room file budget would be exceeded
   while (
     session.files.size > 0 &&
@@ -100,8 +146,13 @@ function storeRoomFile(
     if (!oldestKey) break;
     const evicted = session.files.get(oldestKey);
     if (evicted) {
-      session.totalFileBytes = Math.max(0, session.totalFileBytes - evicted.buffer.length);
+      session.totalFileBytes = Math.max(0, session.totalFileBytes - evicted.size);
       session.files.delete(oldestKey);
+      if (store && !evicted.buffer) {
+        store.deleteFile(roomCode, evicted.id).catch((err) => {
+          console.warn(`Eski dosya silinemedi (${roomCode}/${evicted.id}):`, err.message);
+        });
+      }
     }
   }
 
@@ -110,11 +161,25 @@ function storeRoomFile(
     id: fileId,
     name,
     mimeType,
-    buffer,
+    size: buffer.length,
     uploadedAt: Date.now(),
   };
+
+  if (store) {
+    try {
+      await store.writeFile(roomCode, fileId, buffer);
+    } catch (err) {
+      // Disk full or not writable: keep serving the file from memory instead of failing.
+      console.warn(`Dosya diske yazılamadı, bellekte tutuluyor (${roomCode}):`, (err as Error).message);
+      stored.buffer = buffer;
+    }
+  } else {
+    stored.buffer = buffer;
+  }
+
   session.files.set(fileId, stored);
   session.totalFileBytes += buffer.length;
+  scheduleSave(session);
   return stored;
 }
 
@@ -123,11 +188,68 @@ const rooms = new Map<string, RoomSession>();
 function generateRoomCode(): string {
   for (let attempt = 0; attempt < 20; attempt++) {
     const code = String(crypto.randomInt(100000, 999999));
-    if (!rooms.has(code)) {
+    if (!rooms.has(code) && !store?.roomExists(code)) {
       return code;
     }
   }
   return String(Date.now()).slice(-6);
+}
+
+function toPersistedRoom(session: RoomSession): PersistedRoom {
+  const {
+    peers: _peers,
+    screenShareActive: _active,
+    screenShareSenderId: _sender,
+    screenShareMode: _mode,
+    ...state
+  } = session.state;
+  return {
+    version: 1,
+    roomCode: session.state.roomCode,
+    lastActivity: session.lastActivity,
+    state,
+    // Files that only live in memory cannot be restored, so they are not listed.
+    files: Array.from(session.files.values())
+      .filter((f) => !f.buffer)
+      .map(({ id, name, mimeType, size, uploadedAt }) => ({ id, name, mimeType, size, uploadedAt })),
+  };
+}
+
+/** Marks a room as changed and writes it to disk shortly afterwards. */
+function scheduleSave(session: RoomSession): void {
+  if (!store) return;
+  session.dirty = true;
+  if (session.saveTimer) return;
+  session.saveTimer = setTimeout(() => {
+    session.saveTimer = null;
+    if (!session.dirty) return;
+    session.dirty = false;
+    store.saveRoom(toPersistedRoom(session)).catch((err) => {
+      session.dirty = true;
+      console.warn(`Oda ${session.state.roomCode} diske kaydedilemedi:`, err.message);
+    });
+  }, SAVE_DEBOUNCE_MS);
+}
+
+/** Writes every changed room to disk right away (used on shutdown and memory eviction). */
+function flushRoomSync(session: RoomSession): void {
+  if (session.saveTimer) {
+    clearTimeout(session.saveTimer);
+    session.saveTimer = null;
+  }
+  if (!store || !session.dirty) return;
+  try {
+    store.saveRoomSync(toPersistedRoom(session));
+    session.dirty = false;
+  } catch (err) {
+    console.warn(`Oda ${session.state.roomCode} diske kaydedilemedi:`, (err as Error).message);
+  }
+}
+
+function flushAllRoomsSync(): void {
+  for (const session of rooms.values()) {
+    flushRoomSync(session);
+  }
 }
 
 function normalizeRoomCode(raw: string): string {
@@ -144,8 +266,51 @@ function createDefaultDocument(): RoomDocument {
   };
 }
 
-function getOrCreateRoom(roomCode: string): RoomSession {
+/** Returns a room from memory, or loads it from disk. Does not create new rooms. */
+function getRoom(roomCode: string): RoomSession | null {
   const existing = rooms.get(roomCode);
+  if (existing) return existing;
+  if (!store || !isValidRoomCode(roomCode)) return null;
+
+  const persisted = store.loadRoom(roomCode);
+  if (!persisted) return null;
+
+  const files = new Map<string, StoredFile>();
+  let totalFileBytes = 0;
+  for (const meta of [...persisted.files].sort((a, b) => a.uploadedAt - b.uploadedAt)) {
+    const size = Number.isFinite(meta.size) && meta.size > 0 ? meta.size : 0;
+    files.set(meta.id, {
+      id: meta.id,
+      name: String(meta.name || 'belge'),
+      mimeType: String(meta.mimeType || 'application/octet-stream'),
+      size,
+      uploadedAt: Number(meta.uploadedAt) || 0,
+    });
+    totalFileBytes += size;
+  }
+
+  const session: RoomSession = {
+    state: {
+      ...persisted.state,
+      roomCode,
+      peers: [],
+      screenShareActive: false,
+      screenShareSenderId: null,
+      screenShareMode: null,
+    },
+    clients: new Map(),
+    files,
+    totalFileBytes,
+    lastActivity: Number(persisted.lastActivity) || Date.now(),
+    saveTimer: null,
+    dirty: false,
+  };
+  rooms.set(roomCode, session);
+  return session;
+}
+
+function getOrCreateRoom(roomCode: string): RoomSession {
+  const existing = getRoom(roomCode);
   if (existing) {
     existing.lastActivity = Date.now();
     return existing;
@@ -169,9 +334,12 @@ function getOrCreateRoom(roomCode: string): RoomSession {
     files: new Map(),
     totalFileBytes: 0,
     lastActivity: Date.now(),
+    saveTimer: null,
+    dirty: false,
   };
 
   rooms.set(roomCode, session);
+  scheduleSave(session);
   return session;
 }
 
@@ -323,15 +491,52 @@ function extractImageFromMultipart(raw: Buffer, contentType: string): Buffer | n
   return null;
 }
 
-// Periodic cleanup of inactive rooms to keep memory bounded
+// Periodic cleanup of inactive rooms to keep memory bounded.
+// With persistence on, idle rooms are written to disk and can be loaded again later.
 setInterval(() => {
   const now = Date.now();
   for (const [code, session] of rooms.entries()) {
-    if (session.clients.size === 0 && now - session.lastActivity > ROOM_TTL_MS) {
+    if (session.clients.size === 0 && now - session.lastActivity > ROOM_MEMORY_TTL_MS) {
+      flushRoomSync(session);
       rooms.delete(code);
     }
   }
 }, 15 * 60 * 1000).unref();
+
+function pruneDiskRooms(): void {
+  if (!store || ROOM_DISK_TTL_MS <= 0) return;
+  const removed = store.pruneIdleRooms(ROOM_DISK_TTL_MS, (code) => {
+    const session = rooms.get(code);
+    if (!session) return false;
+    // A room still in memory counts as active if devices are connected or it was used recently.
+    return session.clients.size > 0 || Date.now() - session.lastActivity <= ROOM_DISK_TTL_MS;
+  });
+  if (removed > 0) {
+    console.log(`${removed} eski oda diskten silindi (${ROOM_DISK_TTL_DAYS} günden uzun süre kullanılmamış).`);
+  }
+}
+
+if (store) {
+  pruneDiskRooms();
+  setInterval(pruneDiskRooms, 60 * 60 * 1000).unref();
+  console.log(
+    `Odalar kalıcı olarak saklanıyor: ${store.dataDir} ` +
+      `(${store.listRoomCodes().length} oda, ${ROOM_DISK_TTL_DAYS > 0 ? `${ROOM_DISK_TTL_DAYS} gün kullanılmayan odalar silinir` : 'otomatik silme kapalı'}).`
+  );
+} else {
+  console.log('Kalıcı saklama kapalı: odalar ve dosyalar sadece bellekte tutuluyor.');
+}
+
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`${signal} alındı, odalar diske kaydediliyor...`);
+  flushAllRoomsSync();
+  process.exit(0);
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
 
 async function startServer() {
   const app = express();
@@ -342,7 +547,7 @@ async function startServer() {
   app.post(
     '/api/rooms/:code/quick-snap',
     express.raw({ type: () => true, limit: MAX_QUICK_SNAP_BYTES }),
-    (req, res) => {
+    async (req, res) => {
       const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
         .split(',')[0]
         .trim();
@@ -405,7 +610,7 @@ async function startServer() {
 
       const session = getOrCreateRoom(code);
       const ext = meta.mime === 'image/png' ? 'png' : meta.mime === 'image/webp' ? 'webp' : 'jpg';
-      const stored = storeRoomFile(
+      const stored = await storeRoomFile(
         session,
         `zkitap-aktarim-${Date.now()}.${ext}`,
         meta.mime,
@@ -456,6 +661,7 @@ async function startServer() {
         panY: 0,
       };
       session.lastActivity = Date.now();
+      scheduleSave(session);
 
       broadcast(session, {
         type: 'doc:updated',
@@ -514,7 +720,7 @@ async function startServer() {
       res.status(400).json({ error: 'Geçersiz oda kodu.' });
       return;
     }
-    const session = rooms.get(code);
+    const session = getRoom(code);
     res.json({
       exists: Boolean(session),
       roomCode: code,
@@ -532,7 +738,7 @@ async function startServer() {
       },
       limit: MAX_UPLOAD_BYTES,
     }),
-    (req, res) => {
+    async (req, res) => {
       const code = normalizeRoomCode(req.params.code || '');
       if (code.length !== 6) {
         res.status(400).json({ error: 'Geçersiz oda kodu.' });
@@ -569,7 +775,7 @@ async function startServer() {
       }
 
       const fileName = sanitizeFileName(decodedName);
-      const stored = storeRoomFile(session, fileName, contentType, bodyBuffer);
+      const stored = await storeRoomFile(session, fileName, contentType, bodyBuffer);
       session.lastActivity = Date.now();
 
       const fileUrl = `/api/rooms/${code}/file/${stored.id}`;
@@ -665,7 +871,7 @@ async function startServer() {
           if (totalExtractedBytes > MAX_ARCHIVE_UNCOMPRESSED_BYTES) {
             break;
           }
-          const stored = storeRoomFile(
+          const stored = await storeRoomFile(
             session,
             `${archiveName}-s${i + 1}`,
             item.mime,
@@ -697,8 +903,8 @@ async function startServer() {
   // Serve uploaded room document safely
   app.get('/api/rooms/:code/file/:fileId', (req, res) => {
     const code = normalizeRoomCode(req.params.code || '');
-    const fileId = String(req.params.fileId || '').replace(/[^a-f0-9]/gi, '');
-    const session = rooms.get(code);
+    const fileId = String(req.params.fileId || '').replace(/[^a-f0-9]/gi, '').toLowerCase();
+    const session = code.length === 6 ? getRoom(code) : null;
     const file = session?.files.get(fileId);
 
     if (!file) {
@@ -707,10 +913,32 @@ async function startServer() {
     }
 
     res.setHeader('Content-Type', file.mimeType);
-    res.setHeader('Content-Length', String(file.buffer.length));
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.send(file.buffer);
+
+    if (file.buffer) {
+      res.setHeader('Content-Length', String(file.buffer.length));
+      res.send(file.buffer);
+      return;
+    }
+
+    if (!store || !isValidFileId(fileId)) {
+      res.status(404).json({ error: 'Dosya bulunamadı.' });
+      return;
+    }
+    const filePath = store.filePath(code, fileId);
+    const stream = fs.createReadStream(filePath);
+    stream.on('open', () => {
+      res.setHeader('Content-Length', String(file.size));
+      stream.pipe(res);
+    });
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(404).json({ error: 'Dosya bulunamadı.' });
+      } else {
+        res.destroy();
+      }
+    });
   });
 
   const server = http.createServer(app);
@@ -746,6 +974,8 @@ async function startServer() {
     const vite = await createViteServer({
       server: {
         middlewareMode: true,
+        // Uploaded files are written under the data folder; Vite must not watch them.
+        watch: process.env.DISABLE_HMR === 'true' ? null : { ignored: (watchedPath: string) => path.resolve(watchedPath).startsWith(DATA_DIR) },
         hmr: process.env.DISABLE_HMR === 'true' ? false : { server, path: '/__vite_hmr' },
       },
       appType: 'spa',
@@ -826,6 +1056,7 @@ async function startServer() {
 
         session.clients.set(activeClientId, { ws, peer });
         session.lastActivity = Date.now();
+        scheduleSave(session);
         const peers = syncPeersList(session);
 
         // Send authoritative full state to joining client
@@ -1225,6 +1456,10 @@ async function startServer() {
           );
           break;
         }
+      }
+
+      if (STATE_CHANGING_MESSAGES.has(msg.type)) {
+        scheduleSave(activeRoom);
       }
     };
 

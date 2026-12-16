@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Kalıcı oda ve dosya verisi (TAHTA_DATA_DIR)
+data/
