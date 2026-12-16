@@ -93,7 +93,7 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
   const dragCounterRef = useRef(0);
   const stageExportRef = useRef<(() => Promise<Blob | null>) | null>(null);
   const videoElementRef = useRef<HTMLVideoElement | null>(null);
-  const rtcSignalHandlerRef = useRef<((senderId: string, signal: RtcSignalPayload) => void) | null>(null);
+  const rtcSignalHandlerRef = useRef<((senderId: string, signal: RtcSignalPayload) => Promise<void>) | null>(null);
   const rtcRequestHandlerRef = useRef<((senderId: string) => void) | null>(null);
 
   const supportsDisplayCapture =
@@ -104,7 +104,11 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
     roomCode,
     role: 'tablet',
     deviceLabel: 'Apple Tablet (iPad)',
-    onRtcSignal: (senderId, signal) => rtcSignalHandlerRef.current?.(senderId, signal),
+    onRtcSignal: (senderId, signal) => {
+      rtcSignalHandlerRef.current?.(senderId, signal).catch((err) => {
+        console.warn('WebRTC signal handling failed:', err);
+      });
+    },
     onRtcRequestOffer: (senderId) => rtcRequestHandlerRef.current?.(senderId),
   });
 

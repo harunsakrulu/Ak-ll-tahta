@@ -435,6 +435,8 @@ export function useOfflineP2P(role: PeerRole) {
         }
       };
       dc.onclose = () => {
+        // An old channel closing after a re-pair must not wipe the new one.
+        if (dcRef.current !== dc) return;
         setP2pStatus('idle');
         dcRef.current = null;
       };

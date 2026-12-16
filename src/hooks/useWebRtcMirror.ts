@@ -18,7 +18,6 @@ interface UseWebRtcMirrorOptions {
 export function useWebRtcMirror({
   role,
   clientId,
-  peers,
   screenShareActive,
   screenShareSenderId,
   sendMessage,
@@ -125,14 +124,10 @@ export function useWebRtcMirror({
         };
       }
 
+      // Viewers receive the status broadcast and request their own offer
+      // (rtc:request-offer). Sending offers here as well produced two competing
+      // offers per viewer and broke the connection.
       sendMessageRef.current({ type: 'rtc:status', active: true, mode: 'screen' });
-
-      // Offer to all currently connected viewers
-      for (const peer of peers) {
-        if (peer.clientId !== clientId) {
-          void createOfferForPeer(peer.clientId);
-        }
-      }
       return true;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'NotAllowedError') {
@@ -142,7 +137,7 @@ export function useWebRtcMirror({
       }
       return false;
     }
-  }, [clientId, createOfferForPeer, peers, stopLocalShare]);
+  }, [stopLocalShare]);
 
   const startCameraShare = useCallback(async () => {
     setRtcError(null);
@@ -174,23 +169,19 @@ export function useWebRtcMirror({
       }
 
       sendMessageRef.current({ type: 'rtc:status', active: true, mode: 'camera' });
-
-      for (const peer of peers) {
-        if (peer.clientId !== clientId) {
-          void createOfferForPeer(peer.clientId);
-        }
-      }
       return true;
     } catch {
       setRtcError('Kamera izni alınamadı. Lütfen tarayıcı ayarlarından kamera erişimine izin verin.');
       return false;
     }
-  }, [clientId, createOfferForPeer, peers, stopLocalShare]);
+  }, [stopLocalShare]);
 
   const handleRtcRequestOffer = useCallback(
     (requesterId: string) => {
       if (localStreamRef.current) {
-        void createOfferForPeer(requesterId);
+        createOfferForPeer(requesterId).catch((err) => {
+          console.warn('WebRTC offer failed:', err);
+        });
       }
     },
     [createOfferForPeer]
@@ -236,7 +227,8 @@ export function useWebRtcMirror({
         });
       } else if (signal.type === 'answer' && signal.sdp) {
         const pc = peerConnectionsRef.current.get(senderId);
-        if (pc) {
+        // Ignore stale answers for an offer that was already replaced or answered.
+        if (pc && pc.signalingState === 'have-local-offer') {
           await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
           const queued = pendingIceRef.current.get(senderId) || [];
           for (const cand of queued) {

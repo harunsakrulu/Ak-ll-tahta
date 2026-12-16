@@ -32,14 +32,18 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
   const [boardColor, setBoardColor] = useState('#0284C7');
 
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const rtcSignalHandlerRef = useRef<((senderId: string, signal: RtcSignalPayload) => void) | null>(null);
+  const rtcSignalHandlerRef = useRef<((senderId: string, signal: RtcSignalPayload) => Promise<void>) | null>(null);
   const rtcRequestHandlerRef = useRef<((senderId: string) => void) | null>(null);
 
   const sync = useRoomSync({
     roomCode,
     role: 'board',
     deviceLabel: 'Akıllı Tahta',
-    onRtcSignal: (senderId, signal) => rtcSignalHandlerRef.current?.(senderId, signal),
+    onRtcSignal: (senderId, signal) => {
+      rtcSignalHandlerRef.current?.(senderId, signal).catch((err) => {
+        console.warn('WebRTC signal handling failed:', err);
+      });
+    },
     onRtcRequestOffer: (senderId) => rtcRequestHandlerRef.current?.(senderId),
   });
 
