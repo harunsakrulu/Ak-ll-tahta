@@ -710,7 +710,7 @@ async function startServer() {
   const server = http.createServer(app);
 
   // Real-time WebSocket server mounted strictly on /ws via manual upgrade routing
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 5 * 1024 * 1024 });
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
 
   server.on('upgrade', (request, socket, head) => {
     const pathname = new URL(request.url || '/', 'http://localhost').pathname;
@@ -748,7 +748,7 @@ async function startServer() {
   } else {
     const distPath = path.resolve(__dirname, 'dist');
     app.use(express.static(distPath));
-    app.get('/{*splat}', (_req, res) => {
+    app.get('*', (_req, res) => {
       const indexFile = path.join(distPath, 'index.html');
       if (fs.existsSync(indexFile)) {
         res.sendFile(indexFile);
@@ -762,7 +762,22 @@ async function startServer() {
     let activeRoom: RoomSession | null = null;
     let activeClientId: string | null = null;
 
+    // Without an 'error' listener, ws re-throws socket errors (e.g. an oversized frame)
+    // as an uncaught exception and the whole server process exits.
+    ws.on('error', (err) => {
+      console.warn('WebSocket error:', err.message);
+    });
+
     ws.on('message', (raw) => {
+      try {
+        handleClientMessage(raw);
+      } catch (err) {
+        // A single malformed message must never take down every room on the server.
+        console.warn('WebSocket message handling failed:', err);
+      }
+    });
+
+    const handleClientMessage = (raw: WebSocket.RawData) => {
       let msg: ClientMessage;
       try {
         msg = JSON.parse(raw.toString()) as ClientMessage;
@@ -1202,7 +1217,7 @@ async function startServer() {
           break;
         }
       }
-    });
+    };
 
     ws.on('close', () => {
       if (activeRoom && activeClientId) {
