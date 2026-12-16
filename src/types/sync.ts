@@ -115,6 +115,8 @@ export type ClientMessage =
   | { type: 'doc:set'; document: RoomDocument }
   | { type: 'doc:append-page'; pageUrl: string; aspectRatio?: number; name?: string }
   | { type: 'doc:aspect'; page: number; aspectRatio: number }
+  /** Corrects a PDF's page count once it is known, without clearing its annotations. */
+  | { type: 'doc:pagecount'; docId: string; pageCount: number }
   | { type: 'viewport:update'; viewport: ViewportState }
   | { type: 'board-draw:toggle'; enabled: boolean }
   | { type: 'laser:move'; x: number; y: number; page: number; color: string }

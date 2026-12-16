@@ -13,6 +13,34 @@ import type {
   ViewportState,
 } from '../types/sync';
 
+interface HistoryOp {
+  added: Stroke[];
+  removed: Stroke[];
+}
+
+const MAX_HISTORY = 30;
+const MAX_OUTBOX = 3000;
+const PING_INTERVAL_MS = 15000;
+const HEARTBEAT_TIMEOUT_MS = 40000;
+// Messages that only matter live and are pointless to replay after a reconnect.
+const TRANSIENT_MESSAGES = new Set<ClientMessage['type']>([
+  'ping',
+  'laser:move',
+  'laser:end',
+  'rtc:signal',
+  'rtc:request-offer',
+  'rtc:status',
+  'board:request-share',
+]);
+
+async function uploadErrorMessage(response: Response, fallback: string): Promise<string> {
+  if (response.status === 413) {
+    return 'Dosya çok büyük. En fazla 45 MB yükleyebilirsiniz.';
+  }
+  const data = (await response.json().catch(() => ({}))) as { error?: string };
+  return data.error || fallback;
+}
+
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
 interface UseRoomSyncOptions {
@@ -56,61 +84,144 @@ export function useRoomSync({
 
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [roomState, setRoomState] = useState<RoomState | null>(null);
+  // Always-current copy of roomState so actions can read it and send messages
+  // without putting side effects inside React state updaters.
+  const roomStateRef = useRef<RoomState | null>(null);
+  const updateRoomState = useCallback(
+    (fn: (prev: RoomState | null) => RoomState | null) => {
+      const prev = roomStateRef.current;
+      const next = fn(prev);
+      if (next === prev) return;
+      roomStateRef.current = next;
+      setRoomState(next);
+    },
+    []
+  );
   const [laser, setLaser] = useState<LaserPointer | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [boardShareRequested, setBoardShareRequested] = useState(false);
 
-  // Per-page undo/redo snapshots managed locally for instant response
-  const undoStackRef = useRef<Record<number, Stroke[][]>>({});
-  const redoStackRef = useRef<Record<number, Stroke[][]>>({});
+  // Per-page undo/redo history of this device's own actions. Each entry records which
+  // strokes were added and removed, so undo only touches those strokes and never
+  // wipes what the other device drew in the meantime.
+  const undoStackRef = useRef<Record<number, HistoryOp[]>>({});
+  const redoStackRef = useRef<Record<number, HistoryOp[]>>({});
   const [historyVersion, setHistoryVersion] = useState(0);
+
+  // Changes made while the connection is down are queued and replayed after reconnecting.
+  const outboxRef = useRef<ClientMessage[]>([]);
+  const skipRoomStatesRef = useRef(0);
 
   const sendMessage = useCallback((msg: ClientMessage) => {
     const ws = wsRef.current;
     if (ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify(msg));
+      return;
+    }
+    if (TRANSIENT_MESSAGES.has(msg.type)) return;
+    if (outboxRef.current.length < MAX_OUTBOX) {
+      outboxRef.current.push(msg);
     }
   }, []);
 
   // Connect & auto-reconnect WebSocket
   useEffect(() => {
     unmountedRef.current = false;
+    // Each run of this effect owns its sockets; a later run (new room code) must not
+    // be disturbed by callbacks from an older socket.
+    let disposed = false;
+    let lastMessageAt = Date.now();
+
+    const clearTimers = () => {
+      if (pingTimerRef.current) {
+        window.clearInterval(pingTimerRef.current);
+        pingTimerRef.current = null;
+      }
+      if (reconnectTimerRef.current) {
+        window.clearTimeout(reconnectTimerRef.current);
+        reconnectTimerRef.current = null;
+      }
+    };
+
+    const scheduleReconnect = () => {
+      if (disposed) return;
+      clearTimers();
+      reconnectAttemptRef.current += 1;
+      setStatus('reconnecting');
+      const delay = Math.min(5000, 600 * Math.pow(1.5, reconnectAttemptRef.current));
+      reconnectTimerRef.current = window.setTimeout(connect, delay);
+    };
+
+    // Drop a socket that is no longer delivering anything and start a fresh one right away.
+    const dropSocket = (ws: WebSocket) => {
+      ws.onopen = null;
+      ws.onmessage = null;
+      ws.onclose = null;
+      ws.onerror = null;
+      try {
+        ws.close();
+      } catch {
+        // already closed
+      }
+    };
 
     function connect() {
-      if (unmountedRef.current) return;
+      if (disposed) return;
       setStatus(reconnectAttemptRef.current === 0 ? 'connecting' : 'reconnecting');
 
       const ws = new WebSocket(getWebSocketUrl());
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (unmountedRef.current) {
-          ws.close();
+        if (disposed || wsRef.current !== ws) {
+          dropSocket(ws);
           return;
         }
         reconnectAttemptRef.current = 0;
+        lastMessageAt = Date.now();
         setStatus('connected');
         setErrorMessage(null);
 
-        ws.send(
-          JSON.stringify({
-            type: 'join',
-            roomCode,
-            role,
-            clientId: clientIdRef.current,
-            deviceLabel,
-          } satisfies ClientMessage)
-        );
+        const joinMessage: ClientMessage = {
+          type: 'join',
+          roomCode,
+          role,
+          clientId: clientIdRef.current,
+          deviceLabel,
+        };
+        ws.send(JSON.stringify(joinMessage));
+
+        const pending = outboxRef.current.splice(0);
+        if (pending.length > 0) {
+          // Ignore the snapshot answering the first join (it lacks our offline changes),
+          // replay the queue, then join again to receive a snapshot that includes them.
+          skipRoomStatesRef.current = 1;
+          for (const msg of pending) {
+            ws.send(JSON.stringify(msg));
+          }
+          ws.send(JSON.stringify(joinMessage));
+        } else {
+          skipRoomStatesRef.current = 0;
+        }
 
         if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
         pingTimerRef.current = window.setInterval(() => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(JSON.stringify({ type: 'ping' }));
+          if (wsRef.current !== ws) return;
+          if (Date.now() - lastMessageAt > HEARTBEAT_TIMEOUT_MS) {
+            // The server stopped answering (Wi-Fi switched, laptop slept...): reconnect.
+            dropSocket(ws);
+            scheduleReconnect();
+            return;
           }
-        }, 25000);
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' } satisfies ClientMessage));
+          }
+        }, PING_INTERVAL_MS);
       };
 
       ws.onmessage = (event) => {
+        if (disposed || wsRef.current !== ws) return;
+        lastMessageAt = Date.now();
         let msg: ServerMessage;
         try {
           msg = JSON.parse(String(event.data)) as ServerMessage;
@@ -120,15 +231,20 @@ export function useRoomSync({
 
         switch (msg.type) {
           case 'room:state':
-            setRoomState(msg.state);
+            if (skipRoomStatesRef.current > 0) {
+              // An older snapshot sent before our queued offline changes were replayed.
+              skipRoomStatesRef.current -= 1;
+              break;
+            }
+            updateRoomState(() => msg.state);
             break;
 
           case 'peers:updated':
-            setRoomState((prev) => (prev ? { ...prev, peers: msg.peers } : prev));
+            updateRoomState((prev) => (prev ? { ...prev, peers: msg.peers } : prev));
             break;
 
           case 'stroke:start':
-            setRoomState((prev) => {
+            updateRoomState((prev) => {
               if (!prev) return prev;
               const pageList = prev.strokesByPage[msg.stroke.page] || [];
               if (pageList.some((s) => s.id === msg.stroke.id)) {
@@ -145,7 +261,7 @@ export function useRoomSync({
             break;
 
           case 'stroke:points':
-            setRoomState((prev) => {
+            updateRoomState((prev) => {
               if (!prev) return prev;
               const pageList = prev.strokesByPage[msg.page];
               if (!pageList) return prev;
@@ -172,7 +288,7 @@ export function useRoomSync({
             break;
 
           case 'stroke:delete':
-            setRoomState((prev) => {
+            updateRoomState((prev) => {
               if (!prev) return prev;
               const pageList = prev.strokesByPage[msg.page];
               if (!pageList) return prev;
@@ -187,7 +303,7 @@ export function useRoomSync({
             break;
 
           case 'page:replace-strokes':
-            setRoomState((prev) => {
+            updateRoomState((prev) => {
               if (!prev) return prev;
               return {
                 ...prev,
@@ -200,12 +316,12 @@ export function useRoomSync({
             break;
 
           case 'page:change':
-            setRoomState((prev) => (prev ? { ...prev, currentPage: msg.page } : prev));
+            updateRoomState((prev) => (prev ? { ...prev, currentPage: msg.page } : prev));
             setLaser(null);
             break;
 
           case 'doc:updated':
-            setRoomState((prev) => {
+            updateRoomState((prev) => {
               if (!prev) return prev;
               if (prev.document.id !== msg.document.id) {
                 undoStackRef.current = {};
@@ -223,7 +339,7 @@ export function useRoomSync({
             break;
 
           case 'doc:aspect':
-            setRoomState((prev) => {
+            updateRoomState((prev) => {
               if (!prev) return prev;
               const existingRatios = prev.document.pageAspectRatios || {};
               return {
@@ -239,15 +355,15 @@ export function useRoomSync({
             break;
 
           case 'bg:change':
-            setRoomState((prev) => (prev ? { ...prev, background: msg.background } : prev));
+            updateRoomState((prev) => (prev ? { ...prev, background: msg.background } : prev));
             break;
 
           case 'viewport:update':
-            setRoomState((prev) => (prev ? { ...prev, viewport: msg.viewport } : prev));
+            updateRoomState((prev) => (prev ? { ...prev, viewport: msg.viewport } : prev));
             break;
 
           case 'board-draw:toggle':
-            setRoomState((prev) => (prev ? { ...prev, boardCanDraw: msg.enabled } : prev));
+            updateRoomState((prev) => (prev ? { ...prev, boardCanDraw: msg.enabled } : prev));
             break;
 
           case 'laser:move':
@@ -266,7 +382,7 @@ export function useRoomSync({
             break;
 
           case 'rtc:status':
-            setRoomState((prev) =>
+            updateRoomState((prev) =>
               prev
                 ? {
                     ...prev,
@@ -297,18 +413,12 @@ export function useRoomSync({
       };
 
       ws.onclose = () => {
-        if (pingTimerRef.current) {
-          window.clearInterval(pingTimerRef.current);
-          pingTimerRef.current = null;
-        }
-        if (unmountedRef.current) {
+        if (wsRef.current !== ws) return;
+        if (disposed) {
           setStatus('disconnected');
           return;
         }
-        reconnectAttemptRef.current += 1;
-        setStatus('reconnecting');
-        const delay = Math.min(5000, 600 * Math.pow(1.5, reconnectAttemptRef.current));
-        reconnectTimerRef.current = window.setTimeout(connect, delay);
+        scheduleReconnect();
       };
 
       ws.onerror = () => {
@@ -316,15 +426,37 @@ export function useRoomSync({
       };
     }
 
+    // Reconnect immediately when the device comes back online or the tab becomes visible.
+    const reconnectNow = () => {
+      if (disposed) return;
+      const ws = wsRef.current;
+      if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
+        return;
+      }
+      if (ws) dropSocket(ws);
+      clearTimers();
+      connect();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') reconnectNow();
+    };
+    window.addEventListener('online', reconnectNow);
+    document.addEventListener('visibilitychange', handleVisibility);
+
     connect();
 
     return () => {
+      disposed = true;
       unmountedRef.current = true;
-      if (reconnectTimerRef.current) window.clearTimeout(reconnectTimerRef.current);
-      if (pingTimerRef.current) window.clearInterval(pingTimerRef.current);
-      wsRef.current?.close();
+      window.removeEventListener('online', reconnectNow);
+      document.removeEventListener('visibilitychange', handleVisibility);
+      clearTimers();
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws) dropSocket(ws);
+      setStatus('disconnected');
     };
-  }, [roomCode, role, deviceLabel]);
+  }, [roomCode, role, deviceLabel, updateRoomState]);
 
   // Clear stale laser dot automatically if pointer stops moving
   useEffect(() => {
@@ -335,19 +467,19 @@ export function useRoomSync({
     return () => window.clearTimeout(timeout);
   }, [laser]);
 
-  const pushUndoSnapshot = useCallback((page: number, currentStrokes: Stroke[]) => {
+  const pushHistory = useCallback((page: number, op: HistoryOp) => {
     const stack = undoStackRef.current[page] || [];
-    undoStackRef.current[page] = [...stack.slice(-29), currentStrokes];
+    undoStackRef.current[page] = [...stack.slice(-(MAX_HISTORY - 1)), op];
     redoStackRef.current[page] = [];
     setHistoryVersion((v) => v + 1);
   }, []);
 
   const startStroke = useCallback(
     (stroke: Stroke) => {
-      setRoomState((prev) => {
+      if (!roomStateRef.current) return;
+      updateRoomState((prev) => {
         if (!prev) return prev;
         const pageList = prev.strokesByPage[stroke.page] || [];
-        pushUndoSnapshot(stroke.page, pageList);
         return {
           ...prev,
           strokesByPage: {
@@ -356,15 +488,16 @@ export function useRoomSync({
           },
         };
       });
+      pushHistory(stroke.page, { added: [stroke], removed: [] });
       sendMessage({ type: 'stroke:start', stroke });
     },
-    [pushUndoSnapshot, sendMessage]
+    [pushHistory, sendMessage, updateRoomState]
   );
 
   const appendStrokePoints = useCallback(
     (strokeId: string, page: number, points: StrokePoint[]) => {
       if (points.length === 0) return;
-      setRoomState((prev) => {
+      updateRoomState((prev) => {
         if (!prev) return prev;
         const pageList = prev.strokesByPage[page];
         if (!pageList) return prev;
@@ -384,7 +517,7 @@ export function useRoomSync({
       });
       sendMessage({ type: 'stroke:points', strokeId, page, points });
     },
-    [sendMessage]
+    [sendMessage, updateRoomState]
   );
 
   const endStroke = useCallback(
@@ -396,92 +529,113 @@ export function useRoomSync({
 
   const deleteStroke = useCallback(
     (strokeId: string, page: number) => {
-      setRoomState((prev) => {
-        if (!prev) return prev;
-        const pageList = prev.strokesByPage[page] || [];
-        if (!pageList.some((s) => s.id === strokeId)) return prev;
-        pushUndoSnapshot(page, pageList);
-        return {
-          ...prev,
-          strokesByPage: {
-            ...prev.strokesByPage,
-            [page]: pageList.filter((s) => s.id !== strokeId),
-          },
-        };
-      });
+      const prev = roomStateRef.current;
+      if (!prev) return;
+      const pageList = prev.strokesByPage[page] || [];
+      const target = pageList.find((s) => s.id === strokeId);
+      if (!target) return;
+      updateRoomState((state) =>
+        state
+          ? {
+              ...state,
+              strokesByPage: {
+                ...state.strokesByPage,
+                [page]: (state.strokesByPage[page] || []).filter((s) => s.id !== strokeId),
+              },
+            }
+          : state
+      );
+      pushHistory(page, { added: [], removed: [target] });
       sendMessage({ type: 'stroke:delete', strokeId, page });
     },
-    [pushUndoSnapshot, sendMessage]
+    [pushHistory, sendMessage, updateRoomState]
+  );
+
+  /** Removes `remove` strokes and (re)adds `add` strokes on a page, locally and on the server. */
+  const applyStrokeChange = useCallback(
+    (page: number, remove: Stroke[], add: Stroke[]) => {
+      const prev = roomStateRef.current;
+      if (!prev) return;
+      const current = prev.strokesByPage[page] || [];
+      const removeIds = new Set(remove.map((s) => s.id));
+      const kept = current.filter((s) => !removeIds.has(s.id));
+      const keptIds = new Set(kept.map((s) => s.id));
+      const toAdd = add.filter((s) => !keptIds.has(s.id));
+
+      for (const s of current) {
+        if (removeIds.has(s.id)) {
+          sendMessage({ type: 'stroke:delete', strokeId: s.id, page });
+        }
+      }
+      for (const s of toAdd) {
+        sendMessage({ type: 'stroke:start', stroke: { ...s, page } });
+      }
+      updateRoomState((state) =>
+        state
+          ? { ...state, strokesByPage: { ...state.strokesByPage, [page]: [...kept, ...toAdd] } }
+          : state
+      );
+    },
+    [sendMessage, updateRoomState]
   );
 
   const undo = useCallback(() => {
-    setRoomState((prev) => {
-      if (!prev) return prev;
-      const page = prev.currentPage;
-      const stack = undoStackRef.current[page] || [];
-      if (stack.length === 0) return prev;
+    const prev = roomStateRef.current;
+    if (!prev) return;
+    const page = prev.currentPage;
+    const stack = undoStackRef.current[page] || [];
+    const op = stack[stack.length - 1];
+    if (!op) return;
+    undoStackRef.current[page] = stack.slice(0, -1);
 
-      const previousStrokes = stack[stack.length - 1];
-      undoStackRef.current[page] = stack.slice(0, -1);
-      const currentStrokes = prev.strokesByPage[page] || [];
-      redoStackRef.current[page] = [...(redoStackRef.current[page] || []), currentStrokes];
-      setHistoryVersion((v) => v + 1);
-
-      sendMessage({ type: 'page:replace-strokes', page, strokes: previousStrokes });
-      return {
-        ...prev,
-        strokesByPage: { ...prev.strokesByPage, [page]: previousStrokes },
-      };
-    });
-  }, [sendMessage]);
+    // Use the latest version of strokes we added (they grew while being drawn).
+    const current = prev.strokesByPage[page] || [];
+    const addedNow = op.added.map((a) => current.find((s) => s.id === a.id) || a);
+    applyStrokeChange(page, addedNow, op.removed);
+    redoStackRef.current[page] = [
+      ...(redoStackRef.current[page] || []),
+      { added: addedNow, removed: op.removed },
+    ];
+    setHistoryVersion((v) => v + 1);
+  }, [applyStrokeChange]);
 
   const redo = useCallback(() => {
-    setRoomState((prev) => {
-      if (!prev) return prev;
-      const page = prev.currentPage;
-      const stack = redoStackRef.current[page] || [];
-      if (stack.length === 0) return prev;
+    const prev = roomStateRef.current;
+    if (!prev) return;
+    const page = prev.currentPage;
+    const stack = redoStackRef.current[page] || [];
+    const op = stack[stack.length - 1];
+    if (!op) return;
+    redoStackRef.current[page] = stack.slice(0, -1);
 
-      const nextStrokes = stack[stack.length - 1];
-      redoStackRef.current[page] = stack.slice(0, -1);
-      const currentStrokes = prev.strokesByPage[page] || [];
-      undoStackRef.current[page] = [...(undoStackRef.current[page] || []), currentStrokes];
-      setHistoryVersion((v) => v + 1);
-
-      sendMessage({ type: 'page:replace-strokes', page, strokes: nextStrokes });
-      return {
-        ...prev,
-        strokesByPage: { ...prev.strokesByPage, [page]: nextStrokes },
-      };
-    });
-  }, [sendMessage]);
+    applyStrokeChange(page, op.removed, op.added);
+    undoStackRef.current[page] = [...(undoStackRef.current[page] || []), op];
+    setHistoryVersion((v) => v + 1);
+  }, [applyStrokeChange]);
 
   const clearPage = useCallback(() => {
-    setRoomState((prev) => {
-      if (!prev) return prev;
-      const page = prev.currentPage;
-      const currentStrokes = prev.strokesByPage[page] || [];
-      if (currentStrokes.length === 0) return prev;
-      pushUndoSnapshot(page, currentStrokes);
-      sendMessage({ type: 'page:replace-strokes', page, strokes: [] });
-      return {
-        ...prev,
-        strokesByPage: { ...prev.strokesByPage, [page]: [] },
-      };
-    });
-  }, [pushUndoSnapshot, sendMessage]);
+    const prev = roomStateRef.current;
+    if (!prev) return;
+    const page = prev.currentPage;
+    const currentStrokes = prev.strokesByPage[page] || [];
+    if (currentStrokes.length === 0) return;
+    pushHistory(page, { added: [], removed: currentStrokes });
+    sendMessage({ type: 'page:replace-strokes', page, strokes: [] });
+    updateRoomState((state) =>
+      state ? { ...state, strokesByPage: { ...state.strokesByPage, [page]: [] } } : state
+    );
+  }, [pushHistory, sendMessage, updateRoomState]);
 
   const changePage = useCallback(
     (page: number) => {
-      setRoomState((prev) => {
-        if (!prev) return prev;
-        const clamped = Math.min(prev.document.pageCount, Math.max(1, page));
-        if (clamped === prev.currentPage) return prev;
-        sendMessage({ type: 'page:change', page: clamped });
-        return { ...prev, currentPage: clamped };
-      });
+      const prev = roomStateRef.current;
+      if (!prev) return;
+      const clamped = Math.min(prev.document.pageCount, Math.max(1, page));
+      if (clamped === prev.currentPage) return;
+      updateRoomState((state) => (state ? { ...state, currentPage: clamped } : state));
+      sendMessage({ type: 'page:change', page: clamped });
     },
-    [sendMessage]
+    [sendMessage, updateRoomState]
   );
 
   const addWhiteboardPage = useCallback(() => {
@@ -490,7 +644,7 @@ export function useRoomSync({
 
   const setBackground = useCallback(
     (background: BoardBackground) => {
-      setRoomState((prev) => (prev ? { ...prev, background } : prev));
+      updateRoomState((prev) => (prev ? { ...prev, background } : prev));
       sendMessage({ type: 'bg:change', background });
     },
     [sendMessage]
@@ -512,11 +666,13 @@ export function useRoomSync({
 
   const updateDocumentAspect = useCallback(
     (page: number, aspectRatio: number) => {
-      setRoomState((prev) => {
+      const current = roomStateRef.current;
+      if (!current) return;
+      const existing = current.document.pageAspectRatios?.[page];
+      if (existing && Math.abs(existing - aspectRatio) < 0.01) return;
+      sendMessage({ type: 'doc:aspect', page, aspectRatio });
+      updateRoomState((prev) => {
         if (!prev) return prev;
-        const existing = prev.document.pageAspectRatios?.[page];
-        if (existing && Math.abs(existing - aspectRatio) < 0.01) return prev;
-        sendMessage({ type: 'doc:aspect', page, aspectRatio });
         return {
           ...prev,
           document: {
@@ -527,12 +683,12 @@ export function useRoomSync({
         };
       });
     },
-    [sendMessage]
+    [sendMessage, updateRoomState]
   );
 
   const updateViewport = useCallback(
     (viewport: ViewportState) => {
-      setRoomState((prev) => (prev ? { ...prev, viewport } : prev));
+      updateRoomState((prev) => (prev ? { ...prev, viewport } : prev));
       sendMessage({ type: 'viewport:update', viewport });
     },
     [sendMessage]
@@ -540,7 +696,7 @@ export function useRoomSync({
 
   const toggleBoardCanDraw = useCallback(
     (enabled: boolean) => {
-      setRoomState((prev) => (prev ? { ...prev, boardCanDraw: enabled } : prev));
+      updateRoomState((prev) => (prev ? { ...prev, boardCanDraw: enabled } : prev));
       sendMessage({ type: 'board-draw:toggle', enabled });
     },
     [sendMessage]
@@ -571,8 +727,7 @@ export function useRoomSync({
       });
 
       if (!response.ok) {
-        const data = (await response.json().catch(() => ({}))) as { error?: string };
-        throw new Error(data.error || 'Dosya yüklenemedi.');
+        throw new Error(await uploadErrorMessage(response, 'Dosya yüklenemedi.'));
       }
 
       return (await response.json()) as {
@@ -591,15 +746,15 @@ export function useRoomSync({
       const response = await fetch(`/api/rooms/${roomCode}/upload-zbook`, {
         method: 'POST',
         headers: {
-          'Content-Type': file.type || 'application/zip',
+          // Browsers report .cbz/.zip with many different types; the server sniffs the archive itself.
+          'Content-Type': 'application/zip',
           'X-File-Name': encodeURIComponent(file.name),
         },
         body: file,
       });
 
       if (!response.ok) {
-        const data = (await response.json().catch(() => ({}))) as { error?: string };
-        throw new Error(data.error || 'Z-Kitap paketi yüklenemedi.');
+        throw new Error(await uploadErrorMessage(response, 'Z-Kitap paketi yüklenemedi.'));
       }
 
       return (await response.json()) as {

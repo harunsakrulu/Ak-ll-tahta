@@ -51,6 +51,7 @@ const MAX_UPLOAD_BYTES = 45 * 1024 * 1024; // 45 MB
 const MAX_ROOM_FILE_BYTES = 85 * 1024 * 1024; // 85 MB per room
 const MAX_ROOM_FILES = 150;
 const MAX_ARCHIVE_PAGES = 120;
+const MAX_DOCUMENT_PAGES = 2000;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 60 * 1024 * 1024;
 const MAX_ARCHIVE_SINGLE_IMAGE_BYTES = 8 * 1024 * 1024;
 // Rooms with no connected device are dropped from memory after this long.
@@ -84,6 +85,7 @@ const STATE_CHANGING_MESSAGES = new Set<string>([
   'doc:set',
   'doc:append-page',
   'doc:aspect',
+  'doc:pagecount',
   'viewport:update',
   'board-draw:toggle',
 ]);
@@ -98,13 +100,6 @@ const ALLOWED_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
   'image/webp',
-]);
-const ARCHIVE_MIME_TYPES = new Set([
-  'application/zip',
-  'application/x-zip-compressed',
-  'application/epub+zip',
-  'application/vnd.comicbook+zip',
-  'application/octet-stream',
 ]);
 const IMAGE_EXT_TO_MIME: Record<string, string> = {
   '.png': 'image/png',
@@ -136,13 +131,26 @@ async function storeRoomFile(
   buffer: Buffer
 ): Promise<StoredFile> {
   const roomCode = session.state.roomCode;
+  // Files the open document still shows must not be evicted, or its pages turn blank.
+  const doc = session.state.document;
+  const inUse = new Set(
+    [doc.fileUrl, ...(doc.pageUrls || [])]
+      .filter((u): u is string => typeof u === 'string')
+      .map((u) => u.split('/').pop() || '')
+  );
   // Evict oldest files if room file budget would be exceeded
   while (
     session.files.size > 0 &&
     (session.files.size >= MAX_ROOM_FILES ||
       session.totalFileBytes + buffer.length > MAX_ROOM_FILE_BYTES)
   ) {
-    const oldestKey = session.files.keys().next().value;
+    let oldestKey: string | undefined;
+    for (const key of session.files.keys()) {
+      if (!inUse.has(key)) {
+        oldestKey = key;
+        break;
+      }
+    }
     if (!oldestKey) break;
     const evicted = session.files.get(oldestKey);
     if (evicted) {
@@ -608,6 +616,12 @@ async function startServer() {
         return;
       }
 
+      // ?test=1 only checks that the Shortcut sends a usable image; it leaves the open book alone.
+      if (req.query.test === '1') {
+        res.json({ ok: true, test: true, roomCode: code });
+        return;
+      }
+
       const session = getOrCreateRoom(code);
       const ext = meta.mime === 'image/png' ? 'png' : meta.mime === 'image/webp' ? 'webp' : 'jpg';
       const stored = await storeRoomFile(
@@ -793,10 +807,9 @@ async function startServer() {
   app.post(
     '/api/rooms/:code/upload-zbook',
     express.raw({
-      type: (req) => {
-        const ct = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-        return !ct || ARCHIVE_MIME_TYPES.has(ct);
-      },
+      // Browsers label .zip/.cbz/.epub files inconsistently (application/x-cbz, application/x-zip...),
+      // so accept any type here; JSZip rejects anything that is not really an archive.
+      type: () => true,
       limit: MAX_UPLOAD_BYTES,
     }),
     async (req, res) => {
@@ -1036,8 +1049,8 @@ async function startServer() {
           return;
         }
 
-        // Leave previous room if rejoining
-        if (activeRoom && activeClientId) {
+        // Leave previous room if rejoining (only if this socket is still the registered one)
+        if (activeRoom && activeClientId && activeRoom.clients.get(activeClientId)?.ws === ws) {
           activeRoom.clients.delete(activeClientId);
           const remaining = syncPeersList(activeRoom);
           broadcast(activeRoom, { type: 'peers:updated', peers: remaining });
@@ -1045,7 +1058,16 @@ async function startServer() {
 
         const session = getOrCreateRoom(code);
         activeRoom = session;
-        activeClientId = msg.clientId || crypto.randomBytes(6).toString('hex');
+        activeClientId =
+          typeof msg.clientId === 'string' && msg.clientId.trim()
+            ? msg.clientId.slice(0, 64)
+            : crypto.randomBytes(6).toString('hex');
+
+        // A device reconnecting with the same id replaces its old, possibly half-open socket.
+        const previous = session.clients.get(activeClientId);
+        if (previous && previous.ws !== ws) {
+          previous.ws.terminate();
+        }
 
         const peer: ConnectedPeer = {
           clientId: activeClientId,
@@ -1249,7 +1271,7 @@ async function startServer() {
           const computedCount =
             msg.document.kind === 'gallery' && safePageUrls && safePageUrls.length > 0
               ? safePageUrls.length
-              : Math.max(1, Math.min(500, Math.floor(msg.document.pageCount || 1)));
+              : Math.max(1, Math.min(MAX_DOCUMENT_PAGES, Math.floor(msg.document.pageCount || 1)));
 
           const nextDoc: RoomDocument = {
             ...msg.document,
@@ -1317,6 +1339,10 @@ async function startServer() {
             aspectRatio: nextRatios[nextPageNum] || currentDoc.aspectRatio || 4 / 3,
             pageAspectRatios: nextRatios,
           };
+          if (existingUrls.length === 0) {
+            // A new gallery starts clean; ink from the previous document must not carry over.
+            activeRoom.state.strokesByPage = {};
+          }
           activeRoom.state.currentPage = nextPageNum;
           if (!activeRoom.state.strokesByPage[nextPageNum]) {
             activeRoom.state.strokesByPage[nextPageNum] = [];
@@ -1351,6 +1377,23 @@ async function startServer() {
               activeClientId
             );
           }
+          break;
+        }
+
+        case 'doc:pagecount': {
+          const doc = activeRoom.state.document;
+          if (doc.id !== msg.docId || doc.kind !== 'pdf') break;
+          const pageCount = Math.max(1, Math.min(MAX_DOCUMENT_PAGES, Math.floor(Number(msg.pageCount) || 1)));
+          if (pageCount === doc.pageCount) break;
+          activeRoom.state.document = { ...doc, pageCount };
+          activeRoom.state.currentPage = Math.min(activeRoom.state.currentPage, pageCount);
+          broadcast(activeRoom, {
+            type: 'doc:updated',
+            document: activeRoom.state.document,
+            currentPage: activeRoom.state.currentPage,
+            strokesByPage: activeRoom.state.strokesByPage,
+            senderId: activeClientId,
+          });
           break;
         }
 
@@ -1464,7 +1507,9 @@ async function startServer() {
     };
 
     ws.on('close', () => {
-      if (activeRoom && activeClientId) {
+      // If the same device already reconnected on a new socket, this old socket must not
+      // remove it (otherwise the board silently stops receiving updates).
+      if (activeRoom && activeClientId && activeRoom.clients.get(activeClientId)?.ws === ws) {
         activeRoom.clients.delete(activeClientId);
         // Stop screen share if sender disconnected
         if (activeRoom.state.screenShareSenderId === activeClientId) {
