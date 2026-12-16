@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { decodeSignalCode, encodeSignalCode, SignalCodeError } from '../lib/signalCode';
 import type {
   BoardBackground,
   LaserPointer,
@@ -96,34 +97,33 @@ function createDefaultOfflineState(): OfflineSessionState {
   };
 }
 
-function encodeSdpToken(desc: RTCSessionDescriptionInit): string {
-  const payload = JSON.stringify({ t: desc.type === 'offer' ? 'o' : 'a', s: desc.sdp || '' });
-  const bytes = new TextEncoder().encode(payload);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
-  }
-  return btoa(binary);
-}
+type ReadSignalResult =
+  | { ok: true; desc: RTCSessionDescriptionInit }
+  | { ok: false; message: string };
 
-function decodeSdpToken(token: string): RTCSessionDescriptionInit | null {
+async function readSignalCode(code: string, expected: 'offer' | 'answer'): Promise<ReadSignalResult> {
+  const wrongKind =
+    expected === 'offer'
+      ? 'Bu kod tahtanın bağlantı kodu değil. Tahtada "Tahta Kodu Oluştur" ile çıkan kodu kullanın.'
+      : 'Bu kod tabletin yanıt kodu değil. Tablette oluşan yanıt kodunu kullanın.';
   try {
-    const cleaned = token.trim().replace(/\s+/g, '');
-    const binary = atob(cleaned);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) {
-      bytes[i] = binary.charCodeAt(i);
-    }
-    const parsed = JSON.parse(new TextDecoder().decode(bytes)) as { t?: string; s?: string };
-    if ((parsed.t !== 'o' && parsed.t !== 'a') || typeof parsed.s !== 'string' || !parsed.s) {
-      return null;
+    const desc = await decodeSignalCode(code);
+    if (desc.type !== expected) return { ok: false, message: wrongKind };
+    return { ok: true, desc };
+  } catch (error) {
+    if (error instanceof SignalCodeError && error.reason === 'unsupported') {
+      return {
+        ok: false,
+        message: 'Bu tarayıcı eşleme kodunu açamıyor. Tarayıcıyı güncelleyin ya da diğer cihazda kodu yeniden oluşturun.',
+      };
     }
     return {
-      type: parsed.t === 'o' ? 'offer' : 'answer',
-      sdp: parsed.s,
+      ok: false,
+      message:
+        expected === 'offer'
+          ? 'Tahta bağlantı kodu okunamadı. Kodun tamamını kopyalayın ya da QR kodu yeniden okutun.'
+          : 'Tablet yanıt kodu okunamadı. Kodun tamamını kopyalayın ya da QR kodu yeniden okutun.',
     };
-  } catch {
-    return null;
   }
 }
 
@@ -502,7 +502,10 @@ export function useOfflineP2P(role: PeerRole) {
       if (!pc.localDescription) {
         throw new Error('Yerel bağlantı kodu oluşturulamadı.');
       }
-      const token = encodeSdpToken(pc.localDescription);
+      const token = await encodeSignalCode({
+        type: pc.localDescription.type === 'offer' ? 'offer' : 'answer',
+        sdp: pc.localDescription.sdp || '',
+      });
       setLocalSignalCode(token);
       setP2pStatus('waiting-answer');
       return token;
@@ -517,9 +520,9 @@ export function useOfflineP2P(role: PeerRole) {
   const acceptOfferAndCreateAnswer = useCallback(
     async (offerToken: string) => {
       disconnectP2P();
-      const offer = decodeSdpToken(offerToken);
-      if (!offer || offer.type !== 'offer') {
-        setP2pError('Geçersiz tahta bağlantı kodu. Lütfen kodun tamamını kopyalayın.');
+      const offer = await readSignalCode(offerToken, 'offer');
+      if (!offer.ok) {
+        setP2pError(offer.message);
         return null;
       }
 
@@ -533,7 +536,7 @@ export function useOfflineP2P(role: PeerRole) {
           attachDataChannel(event.channel);
         };
 
-        await pc.setRemoteDescription(offer);
+        await pc.setRemoteDescription(offer.desc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         await waitForIceGathering(pc);
@@ -541,7 +544,10 @@ export function useOfflineP2P(role: PeerRole) {
         if (!pc.localDescription) {
           throw new Error('Yanıt kodu oluşturulamadı.');
         }
-        const token = encodeSdpToken(pc.localDescription);
+        const token = await encodeSignalCode({
+        type: pc.localDescription.type === 'offer' ? 'offer' : 'answer',
+        sdp: pc.localDescription.sdp || '',
+      });
         setLocalSignalCode(token);
         setP2pStatus('connecting');
         return token;
@@ -561,15 +567,15 @@ export function useOfflineP2P(role: PeerRole) {
       setP2pError('Önce tahta bağlantı kodunu oluşturun.');
       return false;
     }
-    const answer = decodeSdpToken(answerToken);
-    if (!answer || answer.type !== 'answer') {
-      setP2pError('Geçersiz tablet yanıt kodu.');
+    const answer = await readSignalCode(answerToken, 'answer');
+    if (!answer.ok) {
+      setP2pError(answer.message);
       return false;
     }
     try {
       setP2pStatus('connecting');
       setP2pError(null);
-      await pc.setRemoteDescription(answer);
+      await pc.setRemoteDescription(answer.desc);
       // If the devices can't reach each other, say so instead of "connecting" forever.
       window.setTimeout(() => {
         if (pcRef.current === pc && pc.connectionState !== 'connected') {

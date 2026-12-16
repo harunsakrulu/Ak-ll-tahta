@@ -8,6 +8,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Circle,
+  Camera,
   Copy,
   Download,
   Eraser,
@@ -30,6 +31,7 @@ import {
 import { useOfflineP2P } from '../hooks/useOfflineP2P';
 import type { BoardBackground, DrawTool, PeerRole } from '../types/sync';
 import { SynchronizedStage } from './SynchronizedStage';
+import { SignalQrCode, SignalQrScanner } from './SignalQr';
 
 interface OfflineWorkspaceProps {
   initialRole: PeerRole;
@@ -86,6 +88,7 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
   const [showLanModal, setShowLanModal] = useState(initialRole === 'board');
   const [remoteCodeInput, setRemoteCodeInput] = useState('');
   const [copiedCode, setCopiedCode] = useState(false);
+  const [scanTarget, setScanTarget] = useState<'offer' | 'answer' | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
 
@@ -787,9 +790,13 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
 
                   {p2p.localSignalCode && (
                     <div className="pt-2 space-y-2">
+                      <SignalQrCode
+                        value={p2p.localSignalCode}
+                        label="Tabletteki “Tahtadaki QR Kodu Okut” ile bu kodu okutun"
+                      />
                       <textarea
                         readOnly
-                        rows={3}
+                        rows={2}
                         value={p2p.localSignalCode}
                         className="w-full rounded-lg border border-slate-200 bg-white p-2 font-mono-tabular text-[11px] text-slate-700"
                       />
@@ -807,8 +814,17 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
 
                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
                   <div className="text-xs font-semibold text-slate-900">
-                    2. Adım: Tabletin Ürettiği Yanıt Kodunu Yapıştırın
+                    2. Adım: Tabletin Yanıt Kodunu Okutun ya da Yapıştırın
                   </div>
+                  <button
+                    type="button"
+                    disabled={!p2p.localSignalCode}
+                    onClick={() => setScanTarget('answer')}
+                    className="min-h-[40px] px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>Tabletteki QR Kodu Okut</span>
+                  </button>
                   <textarea
                     rows={3}
                     value={remoteCodeInput}
@@ -836,8 +852,16 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
               <div className="mt-5 space-y-4">
                 <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
                   <div className="text-xs font-semibold text-slate-900">
-                    1. Adım: Akıllı Tahtadaki Kodu Yapıştırın
+                    1. Adım: Akıllı Tahtadaki QR Kodu Okutun ya da Kodu Yapıştırın
                   </div>
+                  <button
+                    type="button"
+                    onClick={() => setScanTarget('offer')}
+                    className="min-h-[40px] px-4 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5"
+                  >
+                    <Camera className="w-4 h-4" />
+                    <span>Tahtadaki QR Kodu Okut</span>
+                  </button>
                   <textarea
                     rows={3}
                     value={remoteCodeInput}
@@ -860,11 +884,15 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
                 {p2p.localSignalCode && (
                   <div className="rounded-xl bg-slate-50 border border-slate-200 p-4 space-y-2.5">
                     <div className="text-xs font-semibold text-slate-900">
-                      2. Adım: Bu Yanıt Kodunu Akıllı Tahtaya Girin
+                      2. Adım: Bu Yanıt Kodunu Akıllı Tahtaya Okutun
                     </div>
+                    <SignalQrCode
+                      value={p2p.localSignalCode}
+                      label="Tahtadaki “Tabletteki QR Kodu Okut” ile bu kodu okutun"
+                    />
                     <textarea
                       readOnly
-                      rows={3}
+                      rows={2}
                       value={p2p.localSignalCode}
                       className="w-full rounded-lg border border-slate-200 bg-white p-2 font-mono-tabular text-[11px] text-slate-700"
                     />
@@ -884,6 +912,28 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
             {p2p.p2pError && <p className="mt-3 text-xs text-rose-600">{p2p.p2pError}</p>}
           </div>
         </div>
+      )}
+
+      {scanTarget && (
+        <SignalQrScanner
+          title={scanTarget === 'offer' ? 'Tahtadaki QR kodu okutun' : 'Tabletteki QR kodu okutun'}
+          onClose={() => setScanTarget(null)}
+          onResult={(text) => {
+            const target = scanTarget;
+            setScanTarget(null);
+            setRemoteCodeInput(text);
+            if (target === 'offer') {
+              void p2p.acceptOfferAndCreateAnswer(text);
+            } else {
+              void p2p.acceptLocalAnswer(text).then((ok) => {
+                if (ok) {
+                  setRemoteCodeInput('');
+                  setShowLanModal(false);
+                }
+              });
+            }
+          }}
+        />
       )}
     </div>
   );
