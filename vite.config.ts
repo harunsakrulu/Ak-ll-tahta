@@ -5,8 +5,18 @@ import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
 
+// GitHub Pages serves the site under /<repo>/, so the build can be given a base path.
+// Locally, in the Node server and in the desktop app it stays '/'.
+function normalizeBase(raw: string | undefined): string {
+  const trimmed = (raw || '/').trim();
+  if (!trimmed || trimmed === '/') return '/';
+  return `/${trimmed.replace(/^\/+|\/+$/g, '')}/`;
+}
+
 export default defineConfig(() => {
+  const base = normalizeBase(process.env.TAHTA_BASE_PATH);
   return {
+    base,
     plugins: [
       react(),
       tailwindcss(),
@@ -21,7 +31,7 @@ export default defineConfig(() => {
           'pwa-maskable-512x512.png',
         ],
         manifest: {
-          id: '/',
+          id: base,
           name: 'TahtaBağ — Akıllı Tahta ve Tablet Yansıtma',
           short_name: 'TahtaBağ',
           description:
@@ -29,23 +39,23 @@ export default defineConfig(() => {
           theme_color: '#0F172A',
           background_color: '#F4F6F8',
           display: 'standalone',
-          start_url: '/',
-          scope: '/',
+          start_url: base,
+          scope: base,
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: `${base}pwa-192x192.png`,
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: `${base}pwa-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: `${base}pwa-maskable-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -58,8 +68,8 @@ export default defineConfig(() => {
           cleanupOutdatedCaches: true,
           globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,jpg,woff,woff2}'],
           maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
-          navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws$/],
+          navigateFallback: `${base}index.html`,
+          navigateFallbackDenylist: [/\/api\//, /\/ws$/],
           runtimeCaching: [
             {
               urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

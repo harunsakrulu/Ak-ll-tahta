@@ -78,7 +78,7 @@ export function LandingHub({
       <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-xs border-b border-slate-200">
         <div className="max-w-7xl mx-auto px-6 py-4 flex items-center justify-between gap-8">
           <a
-            href="/"
+            href={import.meta.env.BASE_URL}
             className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
           >
             TahtaBağ

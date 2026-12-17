@@ -4,8 +4,8 @@ interface SampleTextbookPageProps {
   pageNumber: number;
 }
 
-const BIOLOGY_IMAGE = '/src/assets/images/textbook_biology_cell_1797438651640.jpg';
-const PHYSICS_IMAGE = '/src/assets/images/textbook_physics_optics_1797438654801.jpg';
+const BIOLOGY_IMAGE = `${import.meta.env.BASE_URL}src/assets/images/textbook_biology_cell_1797438651640.jpg`;
+const PHYSICS_IMAGE = `${import.meta.env.BASE_URL}src/assets/images/textbook_physics_optics_1797438654801.jpg`;
 
 /**
  * Fixed 1280x800 (16:10) canonical textbook page.

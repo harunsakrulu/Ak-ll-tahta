@@ -47,12 +47,26 @@ function readInitialRoute(): ActiveRoute {
   if (role === 'offline-board') return { view: 'offline-board' };
 
   if (rawRoom.length === 6) {
+    // A room link opened on the static site cannot reach a room server.
+    if (STATIC_SITE) return role === 'board' ? { view: 'offline-board' } : { view: 'offline-tablet' };
     if (role === 'board') return { view: 'board', roomCode: rawRoom };
     if (role === 'split') return { view: 'split', roomCode: rawRoom };
     return { view: 'tablet', roomCode: rawRoom };
   }
   return { view: 'landing' };
 }
+
+/** Root of the app: '/' normally, '/<repo>/' on GitHub Pages. */
+const APP_BASE = import.meta.env.BASE_URL;
+
+/**
+ * True for the GitHub Pages build. Pages only serves static files, so there is no
+ * room server or WebSocket there; only the internet-free (QR / code) pairing works.
+ */
+const STATIC_SITE = import.meta.env.VITE_STATIC_SITE === '1';
+
+const STATIC_SITE_NOTICE =
+  'Bu web sitesinde canlı oda sunucusu yok, bu yüzden internetsiz mod açıldı. Tablet ile tahtayı QR kod ya da eşleme koduyla bağlayabilirsiniz.';
 
 const OFFLINE_FALLBACK_NOTICE =
   'Sunucuya ulaşılamadı, bu yüzden internetsiz moda geçildi. İnternet geri gelince ana sayfadan tekrar oda açabilirsiniz.';
@@ -73,7 +87,11 @@ export default function App() {
   const [route, setRoute] = useState<ActiveRoute>(readInitialRoute);
   const [savedRoomCode, setSavedRoomCode] = useState<string>(loadSavedRoomCode);
   const [busy, setBusy] = useState(false);
-  const [notice, setNotice] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(() => {
+    if (!STATIC_SITE) return null;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('room') ? STATIC_SITE_NOTICE : null;
+  });
 
   const rememberRoomCode = useCallback((code: string) => {
     const clean = code.replace(/\D/g, '').slice(0, 6);
@@ -91,12 +109,12 @@ export default function App() {
     (next: ActiveRoute) => {
       setRoute(next);
       if (next.view === 'landing') {
-        window.history.replaceState({}, '', '/');
+        window.history.replaceState({}, '', APP_BASE);
       } else if (next.view === 'offline-tablet' || next.view === 'offline-board') {
-        window.history.replaceState({}, '', `/?role=${next.view}`);
+        window.history.replaceState({}, '', `${APP_BASE}?role=${next.view}`);
       } else {
         rememberRoomCode(next.roomCode);
-        window.history.replaceState({}, '', `/?room=${next.roomCode}&role=${next.view}`);
+        window.history.replaceState({}, '', `${APP_BASE}?room=${next.roomCode}&role=${next.view}`);
       }
     },
     [rememberRoomCode]
@@ -109,6 +127,7 @@ export default function App() {
   }, []);
 
   const createRoom = useCallback(async (): Promise<string | null> => {
+    if (STATIC_SITE) return null;
     setBusy(true);
     try {
       const response = await fetchWithTimeout('/api/rooms', { method: 'POST' }, 8000);
@@ -127,7 +146,7 @@ export default function App() {
   const handleStartBoard = useCallback(async () => {
     const roomCode = await createRoom();
     if (!roomCode) {
-      setNotice(OFFLINE_FALLBACK_NOTICE);
+      setNotice(STATIC_SITE ? STATIC_SITE_NOTICE : OFFLINE_FALLBACK_NOTICE);
       navigate({ view: 'offline-board' });
       return;
     }
@@ -136,6 +155,11 @@ export default function App() {
 
   const handleStartBoardWithCode = useCallback(
     (roomCode: string) => {
+      if (STATIC_SITE) {
+        setNotice(STATIC_SITE_NOTICE);
+        navigate({ view: 'offline-board' });
+        return;
+      }
       navigate({ view: 'board', roomCode });
     },
     [navigate]
@@ -144,7 +168,7 @@ export default function App() {
   const handleStartTabletNew = useCallback(async () => {
     const roomCode = await createRoom();
     if (!roomCode) {
-      setNotice(OFFLINE_FALLBACK_NOTICE);
+      setNotice(STATIC_SITE ? STATIC_SITE_NOTICE : OFFLINE_FALLBACK_NOTICE);
       navigate({ view: 'offline-tablet' });
       return;
     }
@@ -154,7 +178,7 @@ export default function App() {
   const handleStartDualPreview = useCallback(async () => {
     const roomCode = await createRoom();
     if (!roomCode) {
-      setNotice(OFFLINE_FALLBACK_NOTICE);
+      setNotice(STATIC_SITE ? STATIC_SITE_NOTICE : OFFLINE_FALLBACK_NOTICE);
       navigate({ view: 'offline-tablet' });
       return;
     }
@@ -163,6 +187,11 @@ export default function App() {
 
   const handleJoinTablet = useCallback(
     (roomCode: string) => {
+      if (STATIC_SITE) {
+        setNotice(STATIC_SITE_NOTICE);
+        navigate({ view: 'offline-tablet' });
+        return;
+      }
       navigate({ view: 'tablet', roomCode });
     },
     [navigate]
@@ -214,7 +243,7 @@ export default function App() {
         onStartBoardWithCode={handleStartBoardWithCode}
         onStartTabletNew={handleStartTabletNew}
         onJoinTablet={handleJoinTablet}
-        checkRoomExists={checkRoomExists}
+        checkRoomExists={STATIC_SITE ? undefined : checkRoomExists}
         onStartDualPreview={handleStartDualPreview}
         onStartOfflineTablet={() => navigate({ view: 'offline-tablet' })}
         onStartOfflineBoard={() => navigate({ view: 'offline-board' })}
