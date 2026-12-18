@@ -16,6 +16,7 @@ import { useWebRtcMirror } from '../hooks/useWebRtcMirror';
 import type { DrawTool, RtcSignalPayload } from '../types/sync';
 import { formatRoomCode, PairingModal } from './PairingModal';
 import { SynchronizedStage } from './SynchronizedStage';
+import { AccessGate, AccessRequests, DeviceList } from './AccessPanels';
 import { usePublicOrigin } from '../hooks/usePublicOrigin';
 
 interface SmartboardViewProps {
@@ -62,10 +63,17 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
   rtcRequestHandlerRef.current = rtc.handleRtcRequestOffer;
 
   const publicOrigin = usePublicOrigin();
-  const tabletUrl = `${publicOrigin}/?room=${roomCode}&role=tablet`;
+  // The QR code carries a one-time token: the iPad that scans it first is let in without approval.
+  const tabletUrl = `${publicOrigin}/?room=${roomCode}&role=tablet${
+    sync.pairToken ? `&pair=${encodeURIComponent(sync.pairToken)}` : ''
+  }`;
 
   useEffect(() => {
     let active = true;
+    if (!sync.pairToken) {
+      setWelcomeQr('');
+      return;
+    }
     QRCode.toDataURL(tabletUrl, {
       width: 240,
       margin: 2,
@@ -78,7 +86,7 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
     return () => {
       active = false;
     };
-  }, [tabletUrl]);
+  }, [tabletUrl, sync.pairToken]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -443,9 +451,38 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
         <PairingModal
           roomCode={roomCode}
           targetRole="tablet"
+          pairToken={sync.pairToken}
           onClose={() => setShowPairingModal(false)}
+          footer={
+            <DeviceList
+              devices={sync.trustedDevices}
+              peers={state?.peers ?? []}
+              selfId={sync.clientId}
+              isOwner={sync.isOwner}
+              onRevoke={sync.revokeDevice}
+            />
+          }
         />
       )}
+
+      {sync.access === 'granted' && (
+        <AccessRequests
+          requests={sync.pendingRequests}
+          onDecide={sync.decideAccess}
+          qrJoinNotice={sync.qrJoinNotice}
+          onDismissNotice={sync.dismissQrJoinNotice}
+          onRevoke={sync.revokeDevice}
+          keyboardShortcuts={!compact}
+        />
+      )}
+
+      <AccessGate
+        access={sync.access}
+        problem={sync.accessProblem}
+        role="board"
+        onRetry={sync.retryAccess}
+        onExit={onExit}
+      />
     </div>
   );
 }

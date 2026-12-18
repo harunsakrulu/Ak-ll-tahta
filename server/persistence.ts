@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import type { RoomState } from '../src/types/sync.ts';
+import type { PersistedAuth } from './auth.ts';
 
 /**
  * Disk persistence for TahtaBağ rooms.
@@ -35,6 +36,8 @@ export interface PersistedRoom {
   lastActivity: number;
   state: PersistedRoomState;
   files: PersistedFileMeta[];
+  /** Owner key hash, Shortcut key and approved devices. Missing in rooms saved by older versions. */
+  auth?: PersistedAuth;
 }
 
 const ROOM_CODE_RE = /^\d{6}$/;

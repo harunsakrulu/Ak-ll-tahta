@@ -112,27 +112,43 @@ async function loadOrCreateCertificate(): Promise<{ key: string; cert: string } 
 }
 
 /** Tahta her açıldığında aynı oda kodunu kullanır; böylece tabletler aynı kodla yeniden bağlanır. */
-async function ensureBoardRoom(port: number): Promise<string> {
+interface BoardRoom {
+  roomCode: string;
+  ownerKey: string;
+}
+
+/**
+ * Tahtanın kendi odası: kod her açılışta aynı kalır (Kestirmeler ve tabletler onu hatırlar).
+ * Odaya girmek için kod yetmez; tahta, kayıtlı sahip anahtarıyla girer, diğer cihazlar onay bekler.
+ */
+async function ensureBoardRoom(port: number): Promise<BoardRoom> {
   const stateFile = path.join(app.getPath('userData'), 'tahta.json');
   const base = `http://127.0.0.1:${port}`;
   try {
-    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as { roomCode?: string };
-    if (saved.roomCode && /^\d{6}$/.test(saved.roomCode)) {
+    const saved = JSON.parse(fs.readFileSync(stateFile, 'utf8')) as Partial<BoardRoom>;
+    if (
+      saved.roomCode &&
+      /^\d{6}$/.test(saved.roomCode) &&
+      typeof saved.ownerKey === 'string' &&
+      saved.ownerKey.length >= 16
+    ) {
       const res = await fetch(`${base}/api/rooms/${saved.roomCode}`);
       const data = (await res.json()) as { exists?: boolean };
-      if (data.exists) return saved.roomCode;
+      if (data.exists) return { roomCode: saved.roomCode, ownerKey: saved.ownerKey };
     }
   } catch {
     // Kayıt yok ya da bozuk: yeni oda açılır.
   }
+  // Eski sürümün kaydında sahip anahtarı yoktur; o oda bir kez yenisiyle değiştirilir.
   const res = await fetch(`${base}/api/rooms`, { method: 'POST' });
-  const { roomCode } = (await res.json()) as { roomCode: string };
+  if (!res.ok) throw new Error(`Oda açılamadı (${res.status})`);
+  const room = (await res.json()) as BoardRoom;
   try {
-    fs.writeFileSync(stateFile, JSON.stringify({ roomCode }));
+    fs.writeFileSync(stateFile, JSON.stringify(room), { mode: 0o600 });
   } catch {
     // Kaydedilemese de bu oturum çalışır.
   }
-  return roomCode;
+  return room;
 }
 
 function isAppUrl(url: string): boolean {
@@ -248,8 +264,9 @@ async function start(): Promise<void> {
 
   let startUrl = `${appOrigin}/`;
   try {
-    const roomCode = await ensureBoardRoom(server.port);
-    startUrl = `${appOrigin}/?room=${roomCode}&role=board`;
+    const { roomCode, ownerKey } = await ensureBoardRoom(server.port);
+    // Anahtar sayfa açılınca adres çubuğundan silinip tarayıcı deposuna alınır.
+    startUrl = `${appOrigin}/?room=${roomCode}&role=board&key=${encodeURIComponent(ownerKey)}`;
   } catch (err) {
     console.warn('Oda açılamadı, ana sayfa gösteriliyor:', err);
   }

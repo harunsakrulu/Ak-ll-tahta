@@ -62,6 +62,23 @@ Dosyaları bir USB belleğe kopyalayıp tahtaya takın.
 4. iPad'de çizdikleriniz, açtığınız PDF ve sayfalar tahtada anında görünür.
 
 Tahta her açıldığında **aynı oda kodunu** kullanır; iPad'de kaydettiğiniz bağlantı ertesi gün de çalışır.
+
+### Kim bağlanabilir
+
+Oda kodunu bilmek tek başına yetmez; sınıftaki biri kodu görüp bağlanamaz.
+
+- **QR'ı okutan ilk cihaz** onaysız girer. QR her kullanımda yenilenir, bu yüzden QR'ın
+  fotoğrafını çeken biri sonradan giremez. Tahtada kısa bir uyarı çıkar: "QR ile bağlandı".
+  Bağlanan siz değilseniz uyarıdaki **Bu ben değilim, çıkar** düğmesine dokunun.
+- **Kodu elle yazan cihaz** bekletilir. Odadaki bir cihazda (tahta ya da iPad'iniz)
+  "Bağlanmak istiyor" kartı çıkar: **Kabul et** ya da **Reddet**. Tahtanın dokunmatiği
+  çalışmıyorsa klavyede **Enter** kabul eder, **Esc** reddeder.
+- Bir kez kabul edilen iPad hatırlanır; ertesi gün yeniden onay istenmez.
+- Hatırlanan cihazları görmek ve çıkarmak için **QR Göster** penceresinin altındaki listeyi kullanın.
+- Kodu çok kez yanlış deneyen cihaz 10 dakika bekletilir.
+
+Güncellemeden önce açılmış eski bir oda ilk açılışta bir kez yeni kodla değiştirilir.
+iPad'deki eski bağlantıyı silip yeni QR'ı okutun.
 Çizimler ve yüklenen dosyalar tahtada saklanır (7 gün kullanılmayan odalar silinir).
 
 Kısayollar: **F11** tam ekran, **F5** yenile, **Ctrl+Q** kapat.
@@ -112,6 +129,8 @@ Aynı yerel ağa bağlı bir tahta (ya da Pardus/Debian yüklü bir bilgisayar) 
 
 1. Paketi kurup TahtaBağ'ı açın. Kartta QR, oda kodu ve `192.168...:3000` gibi bir adres görünmeli.
 2. iPad Kamera'yla QR'ı okutun. iPad'de tablet ekranı açılmalı, tahtanın üst çubuğunda tablet bağlandı görünmeli.
+   Tahtada "QR ile bağlandı" uyarısı çıkmalı.
+2a. İkinci bir cihazda oda kodunu elle yazın. Tahtada onay kartı çıkmalı; Enter ile kabul edin.
 3. iPad'de kalemle çizin. Çizgi tahtada gecikmesiz görünmeli.
 4. iPad'den bir PDF yükleyin, sayfa değiştirin. Tahta aynı sayfayı göstermeli.
 5. Tahtayı kapatıp açın. Aynı oda kodu ve önceki çizimler gelmeli.
@@ -135,6 +154,13 @@ ekrana düşen hatayı not edin:
   AppImage'lar bu yüzden açılmayabiliyor. `.tar.gz` aynı işi kurulum yetkisi olmadan görüyor.
 - Port 3000 doluysa 3001, 3002... denenir. Güvenli adres 3443'ten başlar.
   Ortam değişkenleri: `PORT`, `TAHTA_HTTPS_PORT`, `TAHTA_DATA_DIR`.
+- Erişim: oda açılınca sunucu bir **sahip anahtarı** verir (yalnızca özeti saklanır). Electron bu
+  anahtarı `~/.config/TahtaBag/tahta.json` içinde (izin 0600) tutar ve tahta sayfasını onunla açar.
+  Kabul edilen her cihaza sunucu bir kimlik ve gizli anahtar verir; yeniden bağlanırken bu ikisi gerekir.
+  Yüklemeler `X-Tahta-Auth: kimlik.anahtar` başlığı, Kestirme fotoğrafları `?key=` ister.
+- Deneme sınırları: IP başına 10 dakikada 20 hatalı deneme (`TAHTA_MAX_FAILED_ATTEMPTS`),
+  30 yeni oda (`TAHTA_MAX_NEW_ROOMS`). Ters vekil arkasında `TAHTA_TRUST_PROXY=true` ile
+  `X-Forwarded-For` kullanılır; yalnızca vekil bu başlığı kendisi yazıyorsa açın.
 - Kendinden imzalı sertifika ilk açılışta `~/.config/TahtaBag/tls` içinde üretilir, 300 günde bir yenilenir.
 - Komutlar:
   - `npm run desktop:start` uygulamayı geliştirme bilgisayarında Electron ile açar.

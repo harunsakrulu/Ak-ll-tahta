@@ -101,9 +101,16 @@ export type ClientMessage =
       type: 'join';
       roomCode: string;
       role: PeerRole;
-      clientId: string;
       deviceLabel: string;
+      /** Id and secret the server gave this device earlier; lets it back in without approval. */
+      auth?: DeviceCredentials;
+      /** Owner key of the room, held by whoever created it (e.g. the board app). */
+      ownerKey?: string;
+      /** One-time token from the board's QR code. */
+      pairToken?: string;
     }
+  | { type: 'auth:decide'; requestId: string; accept: boolean }
+  | { type: 'auth:revoke'; clientId: string }
   | { type: 'stroke:start'; stroke: Stroke }
   | { type: 'stroke:points'; strokeId: string; page: number; points: StrokePoint[] }
   | { type: 'stroke:end'; strokeId: string; page: number }
@@ -153,4 +160,46 @@ export type ServerMessage =
   | { type: 'rtc:signal'; senderId: string; signal: RtcSignalPayload }
   | { type: 'board:request-share'; senderId: string }
   | { type: 'pong' }
-  | { type: 'error'; message: string };
+  /** Sent when this device is let in. `secret` is only present when it was just issued. */
+  | {
+      type: 'auth:session';
+      clientId: string;
+      role: PeerRole;
+      owner: boolean;
+      secret?: string;
+      snapKey: string;
+      pairToken: string;
+    }
+  /** This device has to be approved on a device that is already in the room. */
+  | { type: 'auth:pending'; requestId: string }
+  | { type: 'auth:denied'; reason: AccessDeniedReason }
+  /** Devices waiting for approval; sent to everyone already in the room. */
+  | { type: 'auth:requests'; requests: AccessRequest[] }
+  /** Devices allowed into the room (connected or not). */
+  | { type: 'auth:devices'; devices: TrustedDeviceInfo[] }
+  /** The QR code's one-time token changed (it was used). */
+  | { type: 'auth:pairing'; pairToken: string }
+  /** A device joined with the QR code, without anyone pressing "Kabul et". */
+  | { type: 'auth:joined'; clientId: string; deviceLabel: string; role: PeerRole }
+  | { type: 'error'; message: string; code?: 'room-not-found' | 'rate-limited' };
+
+export interface DeviceCredentials {
+  clientId: string;
+  secret: string;
+}
+
+export type AccessDeniedReason = 'rejected' | 'timeout' | 'revoked' | 'busy';
+
+export interface AccessRequest {
+  requestId: string;
+  deviceLabel: string;
+  role: PeerRole;
+  requestedAt: number;
+}
+
+export interface TrustedDeviceInfo {
+  clientId: string;
+  deviceLabel: string;
+  role: PeerRole;
+  owner: boolean;
+}

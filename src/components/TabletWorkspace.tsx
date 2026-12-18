@@ -34,6 +34,7 @@ import {
 import { useRoomSync } from '../hooks/useRoomSync';
 import { useWebRtcMirror } from '../hooks/useWebRtcMirror';
 import type { BoardBackground, DrawTool, RoomDocument, RtcSignalPayload } from '../types/sync';
+import { AccessGate, AccessRequests, DeviceList } from './AccessPanels';
 import { formatRoomCode, PairingModal } from './PairingModal';
 import { SynchronizedStage } from './SynchronizedStage';
 import { ZBookModal } from './ZBookModal';
@@ -1159,13 +1160,42 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
         <PairingModal
           roomCode={roomCode}
           targetRole="board"
+          pairToken={sync.pairToken}
           onClose={() => setShowPairing(false)}
+          footer={
+            <DeviceList
+              devices={sync.trustedDevices}
+              peers={sync.roomState?.peers ?? []}
+              selfId={sync.clientId}
+              isOwner={sync.isOwner}
+              onRevoke={sync.revokeDevice}
+            />
+          }
         />
       )}
+
+      {!compact && sync.access === 'granted' && (
+        <AccessRequests
+          requests={sync.pendingRequests}
+          onDecide={sync.decideAccess}
+          qrJoinNotice={sync.qrJoinNotice}
+          onDismissNotice={sync.dismissQrJoinNotice}
+          onRevoke={sync.revokeDevice}
+        />
+      )}
+
+      <AccessGate
+        access={sync.access}
+        problem={sync.accessProblem}
+        role="tablet"
+        onRetry={sync.retryAccess}
+        onExit={onExit}
+      />
 
       {showZBookModal && (
         <ZBookModal
           roomCode={roomCode}
+          snapKey={sync.snapKey}
           uploading={uploading}
           onClose={() => setShowZBookModal(false)}
           onOpenWebZBook={handleOpenWebZBook}
