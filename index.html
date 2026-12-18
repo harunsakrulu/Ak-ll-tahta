@@ -59,7 +59,7 @@
             }
           } catch (e) {}
           Promise.all(tasks).catch(function () {}).finally(function () {
-            window.location.replace('/?v=' + Date.now());
+            window.location.replace(window.location.pathname + '?v=' + Date.now());
           });
         };
         box.appendChild(title);
