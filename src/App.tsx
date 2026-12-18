@@ -25,6 +25,10 @@ function ScreenLoading() {
   );
 }
 import { checkRoomExists, fetchWithTimeout } from './lib/api';
+import { setOwnerKey, takeKeysFromUrl } from './lib/roomAuth';
+
+// The board app opens /?room=...&key=... and QR codes carry &pair=...; keep those keys out of the address bar.
+takeKeysFromUrl();
 
 type ActiveRoute =
   | { view: 'landing' }
@@ -109,7 +113,9 @@ export default function App() {
     try {
       const response = await fetchWithTimeout('/api/rooms', { method: 'POST' }, 8000);
       if (!response.ok) return null;
-      const data = (await response.json()) as { roomCode: string };
+      const data = (await response.json()) as { roomCode: string; ownerKey?: string };
+      // Whoever opens a room holds its owner key; other devices need approval or the QR code.
+      if (data.ownerKey) setOwnerKey(data.roomCode, data.ownerKey);
       return data.roomCode;
     } catch {
       return null;

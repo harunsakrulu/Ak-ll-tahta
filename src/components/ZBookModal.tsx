@@ -14,6 +14,8 @@ import { usePublicOrigin } from '../hooks/usePublicOrigin';
 
 interface ZBookModalProps {
   roomCode: string;
+  /** Room secret that lets a Shortcut post photos without joining the room. */
+  snapKey: string | null;
   uploading: boolean;
   onClose: () => void;
   onOpenWebZBook: (url: string, title: string) => void;
@@ -40,6 +42,7 @@ const QUICK_WEB_ZBOOKS = [
 
 export function ZBookModal({
   roomCode,
+  snapKey,
   uploading,
   onClose,
   onOpenWebZBook,
@@ -60,7 +63,8 @@ export function ZBookModal({
   const multiImageInputRef = useRef<HTMLInputElement | null>(null);
 
   const publicOrigin = usePublicOrigin();
-  const quickSnapUrl = `${publicOrigin}/api/rooms/${roomCode}/quick-snap`;
+  const keyQuery = snapKey ? `key=${encodeURIComponent(snapKey)}` : '';
+  const quickSnapUrl = `${publicOrigin}/api/rooms/${roomCode}/quick-snap${keyQuery ? `?${keyQuery}` : ''}`;
 
   const handleCopySnapUrl = async () => {
     try {
@@ -113,7 +117,7 @@ export function ZBookModal({
       }
 
       // test=1: the server only checks the image; the open book and its notes stay untouched.
-      const resp = await fetch(`/api/rooms/${roomCode}/quick-snap?test=1`, {
+      const resp = await fetch(`/api/rooms/${roomCode}/quick-snap?test=1${keyQuery ? `&${keyQuery}` : ''}`, {
         method: 'POST',
         headers: { 'Content-Type': 'image/png' },
         body: blob,

@@ -9,14 +9,21 @@ import express from 'express';
 import JSZip from 'jszip';
 import { WebSocketServer, WebSocket } from 'ws';
 import type {
+  AccessDeniedReason,
+  BoardBackground,
   ClientMessage,
   ConnectedPeer,
+  DocumentKind,
+  PeerRole,
   RoomDocument,
   RoomState,
   ServerMessage,
   Stroke,
+  StrokePoint,
+  StrokeTool,
 } from './src/types/sync.ts';
 import { RoomStore, isValidFileId, isValidRoomCode, type PersistedRoom } from './server/persistence.ts';
+import { AttemptLimiter, RoomAuth, type TrustedDevice } from './server/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -37,9 +44,26 @@ interface StoredFile {
   uploadedAt: number;
 }
 
+interface PendingJoin {
+  requestId: string;
+  ws: WebSocket;
+  role: PeerRole;
+  deviceLabel: string;
+  ip: string;
+  requestedAt: number;
+  timer: NodeJS.Timeout;
+  approve: () => void;
+  deny: (reason: AccessDeniedReason) => void;
+}
+
 interface RoomSession {
   state: RoomState;
-  clients: Map<string, { ws: WebSocket; peer: ConnectedPeer }>;
+  clients: Map<string, { ws: WebSocket; peer: ConnectedPeer; device: TrustedDevice }>;
+  auth: RoomAuth;
+  /** Devices waiting for someone in the room to press "Kabul et". */
+  pending: Map<string, PendingJoin>;
+  /** Number of ink points stored in the room, kept within MAX_ROOM_POINTS. */
+  pointCount: number;
   files: Map<string, StoredFile>;
   totalFileBytes: number;
   lastActivity: number;
@@ -55,6 +79,15 @@ const MAX_ARCHIVE_PAGES = 120;
 const MAX_DOCUMENT_PAGES = 2000;
 const MAX_ARCHIVE_UNCOMPRESSED_BYTES = 60 * 1024 * 1024;
 const MAX_ARCHIVE_SINGLE_IMAGE_BYTES = 8 * 1024 * 1024;
+// Limits on ink, so one device cannot fill the server's memory or disk.
+const MAX_STROKE_POINTS = 5000;
+const MAX_POINTS_PER_MESSAGE = 1000;
+const MAX_STROKES_PER_PAGE = 3000;
+const MAX_ROOM_POINTS = 1_000_000;
+// Access control.
+const MAX_PENDING_PER_ROOM = 5;
+const MAX_PENDING_PER_IP = 2;
+const PENDING_TIMEOUT_MS = 2 * 60 * 1000;
 // Rooms with no connected device are dropped from memory after this long.
 // When persistence is on they stay on disk and are loaded again on next use.
 const ROOM_MEMORY_TTL_MS = 4 * 60 * 60 * 1000; // 4 hours
@@ -221,6 +254,7 @@ function toPersistedRoom(session: RoomSession): PersistedRoom {
     files: Array.from(session.files.values())
       .filter((f) => !f.buffer)
       .map(({ id, name, mimeType, size, uploadedAt }) => ({ id, name, mimeType, size, uploadedAt })),
+    auth: session.auth.toPersisted(),
   };
 }
 
@@ -308,6 +342,9 @@ function getRoom(roomCode: string): RoomSession | null {
       screenShareMode: null,
     },
     clients: new Map(),
+    auth: RoomAuth.fromPersisted(persisted.auth),
+    pending: new Map(),
+    pointCount: countRoomPoints(persisted.state.strokesByPage),
     files,
     totalFileBytes,
     lastActivity: Number(persisted.lastActivity) || Date.now(),
@@ -318,13 +355,9 @@ function getRoom(roomCode: string): RoomSession | null {
   return session;
 }
 
-function getOrCreateRoom(roomCode: string): RoomSession {
-  const existing = getRoom(roomCode);
-  if (existing) {
-    existing.lastActivity = Date.now();
-    return existing;
-  }
-
+/** Opens a new, empty room. The owner key is returned only here; the room keeps just its hash. */
+function createRoom(roomCode: string): { session: RoomSession; ownerKey: string } {
+  const { auth, ownerKey } = RoomAuth.create();
   const session: RoomSession = {
     state: {
       roomCode,
@@ -340,6 +373,9 @@ function getOrCreateRoom(roomCode: string): RoomSession {
       screenShareMode: null,
     },
     clients: new Map(),
+    auth,
+    pending: new Map(),
+    pointCount: 0,
     files: new Map(),
     totalFileBytes: 0,
     lastActivity: Date.now(),
@@ -349,7 +385,7 @@ function getOrCreateRoom(roomCode: string): RoomSession {
 
   rooms.set(roomCode, session);
   scheduleSave(session);
-  return session;
+  return { session, ownerKey };
 }
 
 function syncPeersList(session: RoomSession): ConnectedPeer[] {
@@ -376,6 +412,180 @@ function broadcast(
       client.ws.send(payload);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Access control helpers
+// ---------------------------------------------------------------------------
+
+// Behind a reverse proxy every device has the proxy's address; set TAHTA_TRUST_PROXY=true there
+// so the X-Forwarded-For address is used instead. Without a proxy that header must not be trusted.
+const TRUST_PROXY = process.env.TAHTA_TRUST_PROXY === 'true';
+
+function clientIp(req: http.IncomingMessage): string {
+  if (TRUST_PROXY) {
+    const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (forwarded) return forwarded;
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+// Wrong room codes, wrong keys and rejected requests per address: 20 per 10 minutes.
+// Guessing one of 900 000 codes at that pace takes years.
+const failedAttempts = new AttemptLimiter(
+  readPositiveNumberEnv('TAHTA_MAX_FAILED_ATTEMPTS', 20),
+  10 * 60 * 1000
+);
+// New rooms per address: 30 per 10 minutes (each room can hold up to 85 MB of files).
+const roomCreations = new AttemptLimiter(readPositiveNumberEnv('TAHTA_MAX_NEW_ROOMS', 30), 10 * 60 * 1000);
+setInterval(() => {
+  failedAttempts.sweep();
+  roomCreations.sweep();
+}, 10 * 60 * 1000).unref();
+
+const TOO_MANY_ATTEMPTS = 'Çok fazla hatalı deneme yapıldı. Lütfen birkaç dakika sonra tekrar deneyin.';
+const ROOM_NOT_FOUND = 'Bu kodla açık bir oda yok. Kodu tahtadaki ekrandan kontrol edin.';
+
+function sanitizeDeviceLabel(raw: unknown, role: PeerRole): string {
+  const fallback = role === 'board' ? 'Akıllı Tahta' : 'Tablet';
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 48);
+  return cleaned || fallback;
+}
+
+function sendAuthLists(session: RoomSession, ws?: WebSocket): void {
+  const requests: ServerMessage = {
+    type: 'auth:requests',
+    requests: Array.from(session.pending.values()).map(({ requestId, deviceLabel, role, requestedAt }) => ({
+      requestId,
+      deviceLabel,
+      role,
+      requestedAt,
+    })),
+  };
+  const devices: ServerMessage = {
+    type: 'auth:devices',
+    devices: Array.from(session.auth.devices.values()).map((d) => ({
+      clientId: d.id,
+      deviceLabel: d.label,
+      role: d.role,
+      owner: d.owner,
+    })),
+  };
+  if (ws) {
+    sendJson(ws, requests);
+    sendJson(ws, devices);
+  } else {
+    broadcast(session, requests);
+    broadcast(session, devices);
+  }
+}
+
+function broadcastRequests(session: RoomSession): void {
+  broadcast(session, {
+    type: 'auth:requests',
+    requests: Array.from(session.pending.values()).map(({ requestId, deviceLabel, role, requestedAt }) => ({
+      requestId,
+      deviceLabel,
+      role,
+      requestedAt,
+    })),
+  });
+}
+
+/** Approves or rejects a waiting device. Returns false if the request no longer exists. */
+function resolvePending(session: RoomSession, requestId: string, accept: boolean, reason: AccessDeniedReason): boolean {
+  const entry = session.pending.get(requestId);
+  if (!entry) return false;
+  session.pending.delete(requestId);
+  clearTimeout(entry.timer);
+  if (accept) {
+    entry.approve();
+  } else {
+    if (reason === 'rejected') failedAttempts.hit(entry.ip);
+    entry.deny(reason);
+  }
+  broadcastRequests(session);
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// Input checks for drawing messages
+// ---------------------------------------------------------------------------
+
+const STROKE_TOOLS = new Set<StrokeTool>(['pen', 'highlighter', 'line', 'arrow', 'rect', 'ellipse']);
+const BACKGROUNDS = new Set<BoardBackground>(['white', 'grid', 'lined', 'dotted', 'chalkboard']);
+const DOCUMENT_KINDS = new Set<DocumentKind>(['whiteboard', 'sample-book', 'pdf', 'image', 'gallery', 'web-zbook']);
+
+function clampNumber(raw: unknown, min: number, max: number, fallback: number): number {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+/** A page number in 1..MAX_DOCUMENT_PAGES, or null. */
+function toPage(raw: unknown): number | null {
+  const n = Math.floor(Number(raw));
+  return Number.isFinite(n) && n >= 1 && n <= MAX_DOCUMENT_PAGES ? n : null;
+}
+
+function sanitizePoints(raw: unknown, max: number): StrokePoint[] {
+  if (!Array.isArray(raw)) return [];
+  const out: StrokePoint[] = [];
+  for (const p of raw) {
+    if (out.length >= max) break;
+    if (!p || typeof p !== 'object') continue;
+    const x = Number((p as StrokePoint).x);
+    const y = Number((p as StrokePoint).y);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+    const point: StrokePoint = { x: clampNumber(x, -10, 10, 0), y: clampNumber(y, -10, 10, 0) };
+    const pressure = Number((p as StrokePoint).p);
+    if (Number.isFinite(pressure)) point.p = clampNumber(pressure, 0, 1, 0.5);
+    out.push(point);
+  }
+  return out;
+}
+
+function sanitizeStroke(raw: unknown, page: number, authorId: string): Stroke | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const s = raw as Partial<Stroke>;
+  if (typeof s.id !== 'string' || s.id.length === 0 || s.id.length > 80) return null;
+  if (!STROKE_TOOLS.has(s.tool as StrokeTool)) return null;
+  return {
+    id: s.id,
+    page,
+    tool: s.tool as StrokeTool,
+    color: typeof s.color === 'string' && s.color.length <= 40 ? s.color : '#0F172A',
+    width: clampNumber(s.width, 0.0001, 1, 0.004),
+    opacity: clampNumber(s.opacity, 0, 1, 1),
+    points: sanitizePoints(s.points, MAX_STROKE_POINTS),
+    authorId,
+  };
+}
+
+function countRoomPoints(strokesByPage: Record<number, Stroke[]>): number {
+  let total = 0;
+  for (const list of Object.values(strokesByPage || {})) {
+    if (!Array.isArray(list)) continue;
+    for (const s of list) total += Array.isArray(s?.points) ? s.points.length : 0;
+  }
+  return total;
+}
+
+function sanitizeAspectMap(raw: unknown): Record<number, number> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<number, number> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (count >= MAX_DOCUMENT_PAGES) break;
+    const page = toPage(key);
+    const ratio = Number(value);
+    if (page && Number.isFinite(ratio) && ratio > 0.2 && ratio < 5) {
+      out[page] = ratio;
+      count += 1;
+    }
+  }
+  return out;
 }
 
 function sanitizeFileName(raw: string): string {
@@ -605,10 +815,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     '/api/rooms/:code/quick-snap',
     express.raw({ type: () => true, limit: MAX_QUICK_SNAP_BYTES }),
     async (req, res) => {
-      const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || 'unknown')
-        .split(',')[0]
-        .trim();
-      if (!checkSnapRateLimit(ip)) {
+      const ip = clientIp(req);
+      if (!checkSnapRateLimit(ip) || failedAttempts.isBlocked(ip)) {
         res.status(429).json({ error: 'Çok fazla istek gönderildi. Lütfen birkaç saniye bekleyin.' });
         return;
       }
@@ -616,6 +824,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       const code = normalizeRoomCode(req.params.code || '');
       if (code.length !== 6) {
         res.status(400).json({ error: 'Geçersiz 6 haneli oda kodu.' });
+        return;
+      }
+
+      // The Shortcut's address carries the room's key (?key=...), shown only to devices in the room.
+      const session = getRoom(code);
+      const snapKey = req.query.key ?? req.headers['x-tahta-key'];
+      if (!session || !session.auth.checkSnapKey(snapKey)) {
+        failedAttempts.hit(ip);
+        res.status(session ? 403 : 404).json({
+          error: session
+            ? 'Kestirme adresindeki anahtar geçersiz. Adresi tabletteki Z-Kitap penceresinden yeniden kopyalayın.'
+            : ROOM_NOT_FOUND,
+        });
         return;
       }
 
@@ -671,7 +892,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         return;
       }
 
-      const session = getOrCreateRoom(code);
       const ext = meta.mime === 'image/png' ? 'png' : meta.mime === 'image/webp' ? 'webp' : 'jpg';
       const stored = await storeRoomFile(
         session,
@@ -715,6 +935,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         };
         session.state.currentPage = 1;
         session.state.strokesByPage = { 1: [] };
+        session.pointCount = 0;
       }
 
       session.state.viewport = {
@@ -751,10 +972,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   app.use(express.json({ limit: '2mb' }));
 
   // Create a fresh pairing room
-  app.post('/api/rooms', (_req, res) => {
+  // Create a fresh pairing room. The owner key is shown only here: keep it to get back in.
+  app.post('/api/rooms', (req, res) => {
+    if (!roomCreations.hit(clientIp(req))) {
+      res.status(429).json({ error: 'Çok fazla oda açıldı. Lütfen birkaç dakika sonra tekrar deneyin.' });
+      return;
+    }
     const roomCode = generateRoomCode();
-    getOrCreateRoom(roomCode);
-    res.json({ roomCode });
+    const { ownerKey } = createRoom(roomCode);
+    res.json({ roomCode, ownerKey });
   });
 
   // Return local LAN URLs when self-hosted on a classroom smartboard PC without internet
@@ -778,20 +1004,48 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     res.json({ port, lanUrls: urls, httpsPort, httpsUrls });
   });
 
-  // Check if a room exists and return basic status
+  // Check if a room exists. Wrong codes count towards the guessing limit.
   app.get('/api/rooms/:code', (req, res) => {
+    const ip = clientIp(req);
+    if (failedAttempts.isBlocked(ip)) {
+      res.status(429).json({ error: TOO_MANY_ATTEMPTS });
+      return;
+    }
     const code = normalizeRoomCode(req.params.code || '');
     if (code.length !== 6) {
       res.status(400).json({ error: 'Geçersiz oda kodu.' });
       return;
     }
     const session = getRoom(code);
-    res.json({
-      exists: Boolean(session),
-      roomCode: code,
-      peerCount: session ? session.clients.size : 0,
-    });
+    if (!session) failedAttempts.hit(ip);
+    res.json({ exists: Boolean(session), roomCode: code });
   });
+
+  /**
+   * Uploads need a device that is in the room: the X-Tahta-Auth header carries "id.secret".
+   * Returns the room, or null after answering with an error.
+   */
+  const authorizeUpload = (req: express.Request, res: express.Response): RoomSession | null => {
+    const ip = clientIp(req);
+    if (failedAttempts.isBlocked(ip)) {
+      res.status(429).json({ error: TOO_MANY_ATTEMPTS });
+      return null;
+    }
+    const code = normalizeRoomCode(req.params.code || '');
+    const session = code.length === 6 ? getRoom(code) : null;
+    if (!session) {
+      failedAttempts.hit(ip);
+      res.status(404).json({ error: ROOM_NOT_FOUND });
+      return null;
+    }
+    const [id, secret] = String(req.headers['x-tahta-auth'] || '').split('.');
+    if (!session.auth.verifyDevice(id, secret)) {
+      failedAttempts.hit(ip);
+      res.status(403).json({ error: 'Bu cihaz odaya bağlı değil. Sayfayı yenileyip tekrar bağlanın.' });
+      return null;
+    }
+    return session;
+  };
 
   // Upload a PDF book or image page to a room
   app.post(
@@ -804,11 +1058,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       limit: MAX_UPLOAD_BYTES,
     }),
     async (req, res) => {
-      const code = normalizeRoomCode(req.params.code || '');
-      if (code.length !== 6) {
-        res.status(400).json({ error: 'Geçersiz oda kodu.' });
-        return;
-      }
+      const session = authorizeUpload(req, res);
+      if (!session) return;
+      const code = session.state.roomCode;
 
       const contentType = (req.headers['content-type'] || '')
         .split(';')[0]
@@ -828,7 +1080,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         return;
       }
 
-      const session = getOrCreateRoom(code);
       const rawNameHeader = req.headers['x-file-name'];
       let decodedName = 'belge';
       if (typeof rawNameHeader === 'string') {
@@ -864,11 +1115,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       limit: MAX_UPLOAD_BYTES,
     }),
     async (req, res) => {
-      const code = normalizeRoomCode(req.params.code || '');
-      if (code.length !== 6) {
-        res.status(400).json({ error: 'Geçersiz oda kodu.' });
-        return;
-      }
+      const session = authorizeUpload(req, res);
+      if (!session) return;
+      const code = session.state.roomCode;
 
       const bodyBuffer = req.body;
       if (!Buffer.isBuffer(bodyBuffer) || bodyBuffer.length === 0) {
@@ -921,7 +1170,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         );
 
         const limited = imageEntries.slice(0, MAX_ARCHIVE_PAGES);
-        const session = getOrCreateRoom(code);
         const pageUrls: string[] = [];
         let totalExtractedBytes = 0;
 
@@ -1008,7 +1256,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const server = http.createServer(app);
 
   // Real-time WebSocket server mounted strictly on /ws via manual upgrade routing
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
+  // Drawing messages are small; 4 MB leaves plenty of room for a long stroke or a page of ink.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
 
   const secureServer = options.https
     ? https.createServer({ key: options.https.key, cert: options.https.cert }, app)
@@ -1068,9 +1317,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     });
   }
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, request: http.IncomingMessage) => {
+    const ip = clientIp(request);
     let activeRoom: RoomSession | null = null;
     let activeClientId: string | null = null;
+    let activeDevice: TrustedDevice | null = null;
+    // Set while this socket waits for someone in the room to approve it.
+    let pendingIn: { session: RoomSession; requestId: string } | null = null;
 
     // Without an 'error' listener, ws re-throws socket errors (e.g. an oversized frame)
     // as an uncaught exception and the whole server process exits.
@@ -1087,6 +1340,180 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
     });
 
+    const leaveCurrentRoom = () => {
+      if (pendingIn) {
+        const { session, requestId } = pendingIn;
+        pendingIn = null;
+        const entry = session.pending.get(requestId);
+        if (entry && entry.ws === ws) {
+          clearTimeout(entry.timer);
+          session.pending.delete(requestId);
+          broadcastRequests(session);
+        }
+      }
+      if (activeRoom && activeClientId && activeRoom.clients.get(activeClientId)?.ws === ws) {
+        activeRoom.clients.delete(activeClientId);
+        if (activeRoom.state.screenShareSenderId === activeClientId) {
+          activeRoom.state.screenShareActive = false;
+          activeRoom.state.screenShareSenderId = null;
+          activeRoom.state.screenShareMode = null;
+          broadcast(activeRoom, { type: 'rtc:status', active: false, mode: null, senderId: null });
+        }
+        const remaining = syncPeersList(activeRoom);
+        broadcast(activeRoom, { type: 'peers:updated', peers: remaining });
+      }
+      activeRoom = null;
+      activeClientId = null;
+      activeDevice = null;
+    };
+
+    /** Lets this socket into the room as `device` and sends it the room. */
+    const admit = (session: RoomSession, device: TrustedDevice, secret?: string, viaQr = false) => {
+      activeRoom = session;
+      activeClientId = device.id;
+      activeDevice = device;
+      device.lastSeen = Date.now();
+
+      // A device reconnecting with its secret replaces its old, possibly half-open socket.
+      const previous = session.clients.get(device.id);
+      if (previous && previous.ws !== ws) {
+        previous.ws.terminate();
+      }
+
+      const peer: ConnectedPeer = {
+        clientId: device.id,
+        role: device.role,
+        deviceLabel: device.label,
+        connectedAt: Date.now(),
+      };
+      session.clients.set(device.id, { ws, peer, device });
+      session.lastActivity = Date.now();
+      scheduleSave(session);
+      const peers = syncPeersList(session);
+
+      sendJson(ws, {
+        type: 'auth:session',
+        clientId: device.id,
+        role: device.role,
+        owner: device.owner,
+        secret,
+        snapKey: session.auth.snapKey,
+        pairToken: session.auth.pairToken,
+      });
+      // Send authoritative full state to joining client
+      sendJson(ws, { type: 'room:state', state: session.state });
+      sendAuthLists(session, ws);
+      // Notify other peers about updated presence
+      broadcast(session, { type: 'peers:updated', peers }, device.id);
+      if (secret) {
+        // A new device: everyone's device list changes.
+        broadcast(session, {
+          type: 'auth:devices',
+          devices: Array.from(session.auth.devices.values()).map((d) => ({
+            clientId: d.id,
+            deviceLabel: d.label,
+            role: d.role,
+            owner: d.owner,
+          })),
+        }, device.id);
+      }
+      if (viaQr) {
+        broadcast(session, { type: 'auth:pairing', pairToken: session.auth.pairToken }, device.id);
+        broadcast(
+          session,
+          { type: 'auth:joined', clientId: device.id, deviceLabel: device.label, role: device.role },
+          device.id
+        );
+      }
+    };
+
+    const handleJoin = (msg: Extract<ClientMessage, { type: 'join' }>) => {
+      const code = normalizeRoomCode(String(msg.roomCode || ''));
+      if (code.length !== 6) {
+        sendJson(ws, { type: 'error', message: 'Oda kodu 6 haneli olmalıdır.' });
+        return;
+      }
+      if (failedAttempts.isBlocked(ip)) {
+        sendJson(ws, { type: 'error', code: 'rate-limited', message: TOO_MANY_ATTEMPTS });
+        return;
+      }
+
+      // Already in this room on this socket (e.g. the second join after replaying offline changes).
+      if (activeRoom && activeClientId && activeRoom.state.roomCode === code && activeRoom.clients.get(activeClientId)?.ws === ws) {
+        sendJson(ws, { type: 'room:state', state: activeRoom.state });
+        return;
+      }
+      if (pendingIn && pendingIn.session.state.roomCode === code && pendingIn.session.pending.has(pendingIn.requestId)) {
+        return;
+      }
+
+      leaveCurrentRoom();
+
+      const session = getRoom(code);
+      if (!session) {
+        failedAttempts.hit(ip);
+        sendJson(ws, { type: 'error', code: 'room-not-found', message: ROOM_NOT_FOUND });
+        return;
+      }
+
+      const role: PeerRole = msg.role === 'board' ? 'board' : 'tablet';
+      const label = sanitizeDeviceLabel(msg.deviceLabel, role);
+
+      const known = msg.auth ? session.auth.verifyDevice(msg.auth.clientId, msg.auth.secret) : null;
+      if (known) {
+        admit(session, known);
+        return;
+      }
+      if (msg.ownerKey !== undefined && session.auth.checkOwnerKey(msg.ownerKey)) {
+        const { device, secret } = session.auth.addDevice(role, label, true);
+        admit(session, device, secret);
+        return;
+      }
+      if (msg.pairToken !== undefined && session.auth.consumePairToken(msg.pairToken)) {
+        const { device, secret } = session.auth.addDevice(role, label, false);
+        admit(session, device, secret, true);
+        return;
+      }
+      if (msg.ownerKey !== undefined || msg.auth !== undefined) {
+        // A wrong key is worth counting; an expired QR token is not (someone scanned an old photo).
+        if (!msg.auth || !session.auth.devices.has(String(msg.auth.clientId))) failedAttempts.hit(ip);
+      }
+
+      // Nothing that lets it in: ask the devices already in the room.
+      let fromThisIp = 0;
+      for (const entry of session.pending.values()) if (entry.ip === ip) fromThisIp += 1;
+      if (session.pending.size >= MAX_PENDING_PER_ROOM || fromThisIp >= MAX_PENDING_PER_IP) {
+        sendJson(ws, { type: 'auth:denied', reason: 'busy' });
+        return;
+      }
+
+      const requestId = crypto.randomBytes(8).toString('hex');
+      const entry: PendingJoin = {
+        requestId,
+        ws,
+        role,
+        deviceLabel: label,
+        ip,
+        requestedAt: Date.now(),
+        timer: setTimeout(() => resolvePending(session, requestId, false, 'timeout'), PENDING_TIMEOUT_MS),
+        approve: () => {
+          pendingIn = null;
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const { device, secret } = session.auth.addDevice(role, label, false);
+          admit(session, device, secret);
+        },
+        deny: (reason) => {
+          pendingIn = null;
+          sendJson(ws, { type: 'auth:denied', reason });
+        },
+      };
+      entry.timer.unref?.();
+      session.pending.set(requestId, entry);
+      pendingIn = { session, requestId };
+      sendJson(ws, { type: 'auth:pending', requestId });
+      broadcastRequests(session);
+    };
+
     const handleClientMessage = (raw: WebSocket.RawData) => {
       let msg: ClientMessage;
       try {
@@ -1094,6 +1521,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       } catch {
         return;
       }
+      if (!msg || typeof msg !== 'object') return;
 
       if (msg.type === 'ping') {
         sendJson(ws, { type: 'pong' });
@@ -1101,71 +1529,68 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
 
       if (msg.type === 'join') {
-        const code = normalizeRoomCode(msg.roomCode || '');
-        if (code.length !== 6) {
-          sendJson(ws, { type: 'error', message: 'Oda kodu 6 haneli olmalıdır.' });
-          return;
-        }
-
-        // Leave previous room if rejoining (only if this socket is still the registered one)
-        if (activeRoom && activeClientId && activeRoom.clients.get(activeClientId)?.ws === ws) {
-          activeRoom.clients.delete(activeClientId);
-          const remaining = syncPeersList(activeRoom);
-          broadcast(activeRoom, { type: 'peers:updated', peers: remaining });
-        }
-
-        const session = getOrCreateRoom(code);
-        activeRoom = session;
-        activeClientId =
-          typeof msg.clientId === 'string' && msg.clientId.trim()
-            ? msg.clientId.slice(0, 64)
-            : crypto.randomBytes(6).toString('hex');
-
-        // A device reconnecting with the same id replaces its old, possibly half-open socket.
-        const previous = session.clients.get(activeClientId);
-        if (previous && previous.ws !== ws) {
-          previous.ws.terminate();
-        }
-
-        const peer: ConnectedPeer = {
-          clientId: activeClientId,
-          role: msg.role === 'board' ? 'board' : 'tablet',
-          deviceLabel: (msg.deviceLabel || (msg.role === 'board' ? 'Akıllı Tahta' : 'Apple Tablet')).slice(0, 48),
-          connectedAt: Date.now(),
-        };
-
-        session.clients.set(activeClientId, { ws, peer });
-        session.lastActivity = Date.now();
-        scheduleSave(session);
-        const peers = syncPeersList(session);
-
-        // Send authoritative full state to joining client
-        sendJson(ws, { type: 'room:state', state: session.state });
-        // Notify other peers about updated presence
-        broadcast(session, { type: 'peers:updated', peers }, activeClientId);
+        handleJoin(msg);
         return;
       }
 
-      if (!activeRoom || !activeClientId) {
+      // Everything below needs a device that is in the room.
+      if (!activeRoom || !activeClientId || activeRoom.clients.get(activeClientId)?.ws !== ws) {
         return;
       }
 
       activeRoom.lastActivity = Date.now();
 
+      if (msg.type === 'auth:decide') {
+        resolvePending(activeRoom, String(msg.requestId), Boolean(msg.accept), 'rejected');
+        return;
+      }
+
+      if (msg.type === 'auth:revoke') {
+        const targetId = String(msg.clientId);
+        const target = activeRoom.auth.devices.get(targetId);
+        // Nobody removes themselves this way, and only the room's owner devices can remove an owner device.
+        if (!target || targetId === activeClientId || (target.owner && !activeDevice?.owner)) {
+          sendJson(ws, { type: 'error', message: 'Bu cihaz odadan çıkarılamaz.' });
+          return;
+        }
+        activeRoom.auth.removeDevice(targetId);
+        const connected = activeRoom.clients.get(targetId);
+        if (connected) {
+          activeRoom.clients.delete(targetId);
+          sendJson(connected.ws, { type: 'auth:denied', reason: 'revoked' });
+          connected.ws.close(4003, 'revoked');
+          if (activeRoom.state.screenShareSenderId === targetId) {
+            activeRoom.state.screenShareActive = false;
+            activeRoom.state.screenShareSenderId = null;
+            activeRoom.state.screenShareMode = null;
+            broadcast(activeRoom, { type: 'rtc:status', active: false, mode: null, senderId: null });
+          }
+          broadcast(activeRoom, { type: 'peers:updated', peers: syncPeersList(activeRoom) });
+        }
+        sendAuthLists(activeRoom);
+        scheduleSave(activeRoom);
+        return;
+      }
+
+      const room = activeRoom;
+
       switch (msg.type) {
         case 'stroke:start': {
-          const stroke = msg.stroke;
-          const page = Math.max(1, Math.floor(stroke.page || 1));
-          const list = activeRoom.state.strokesByPage[page] || [];
+          const page = toPage(msg.stroke?.page ?? 1);
+          if (!page) break;
+          const safeStroke = sanitizeStroke(msg.stroke, page, activeClientId);
+          if (!safeStroke) break;
+          const list = room.state.strokesByPage[page] || [];
+          if (
+            list.length >= MAX_STROKES_PER_PAGE ||
+            room.pointCount + safeStroke.points.length > MAX_ROOM_POINTS
+          ) {
+            break;
+          }
           // Idempotent check
-          if (!list.some((s) => s.id === stroke.id)) {
-            const safeStroke: Stroke = {
-              ...stroke,
-              page,
-              authorId: activeClientId,
-              points: Array.isArray(stroke.points) ? stroke.points.slice(0, 2000) : [],
-            };
+          if (!list.some((s) => s.id === safeStroke.id)) {
             list.push(safeStroke);
+            room.pointCount += safeStroke.points.length;
             activeRoom.state.strokesByPage[page] = list;
             broadcast(
               activeRoom,
@@ -1177,26 +1602,36 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'stroke:points': {
-          const page = Math.max(1, Math.floor(msg.page || 1));
-          const list = activeRoom.state.strokesByPage[page];
-          if (list && Array.isArray(msg.points) && msg.points.length > 0) {
+          const page = toPage(msg.page);
+          const list = page ? room.state.strokesByPage[page] : undefined;
+          const incoming = sanitizePoints(msg.points, MAX_POINTS_PER_MESSAGE);
+          if (page && list && incoming.length > 0) {
             const target = list.find((s) => s.id === msg.strokeId);
             if (target) {
+              let accepted = incoming;
               if (target.tool === 'pen' || target.tool === 'highlighter') {
-                target.points.push(...msg.points);
+                const allowed = Math.min(
+                  MAX_STROKE_POINTS - target.points.length,
+                  MAX_ROOM_POINTS - room.pointCount
+                );
+                if (allowed <= 0) break;
+                accepted = incoming.slice(0, allowed);
+                target.points.push(...accepted);
+                room.pointCount += accepted.length;
               } else {
                 // Shape tools only need start + latest endpoint
-                const first = target.points[0] || msg.points[0];
-                const last = msg.points[msg.points.length - 1];
+                const first = target.points[0] || incoming[0];
+                const last = incoming[incoming.length - 1];
+                room.pointCount += 2 - target.points.length;
                 target.points = [first, last];
               }
               broadcast(
                 activeRoom,
                 {
                   type: 'stroke:points',
-                  strokeId: msg.strokeId,
+                  strokeId: target.id,
                   page,
-                  points: msg.points,
+                  points: accepted,
                   senderId: activeClientId,
                 },
                 activeClientId
@@ -1207,12 +1642,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'stroke:end': {
+          const page = toPage(msg.page);
+          if (!page || typeof msg.strokeId !== 'string' || msg.strokeId.length > 80) break;
           broadcast(
             activeRoom,
             {
               type: 'stroke:end',
               strokeId: msg.strokeId,
-              page: msg.page,
+              page,
               senderId: activeClientId,
             },
             activeClientId
@@ -1221,11 +1658,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'stroke:delete': {
-          const page = Math.max(1, Math.floor(msg.page || 1));
-          const list = activeRoom.state.strokesByPage[page];
-          if (list) {
+          const page = toPage(msg.page);
+          const list = page ? room.state.strokesByPage[page] : undefined;
+          if (page && list) {
+            const removed = list.filter((s) => s.id === msg.strokeId);
             const next = list.filter((s) => s.id !== msg.strokeId);
             if (next.length !== list.length) {
+              room.pointCount = Math.max(0, room.pointCount - countRoomPoints({ 1: removed }));
               activeRoom.state.strokesByPage[page] = next;
               broadcast(
                 activeRoom,
@@ -1243,8 +1682,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'page:replace-strokes': {
-          const page = Math.max(1, Math.floor(msg.page || 1));
-          const safeStrokes = Array.isArray(msg.strokes) ? msg.strokes : [];
+          const page = toPage(msg.page);
+          if (!page) break;
+          const safeStrokes: Stroke[] = [];
+          const seen = new Set<string>();
+          for (const raw of Array.isArray(msg.strokes) ? msg.strokes.slice(0, MAX_STROKES_PER_PAGE) : []) {
+            const clean = sanitizeStroke(raw, page, (raw as Stroke)?.authorId ? String((raw as Stroke).authorId).slice(0, 64) : activeClientId);
+            if (clean && !seen.has(clean.id)) {
+              seen.add(clean.id);
+              safeStrokes.push(clean);
+            }
+          }
+          const before = countRoomPoints({ 1: room.state.strokesByPage[page] || [] });
+          const after = countRoomPoints({ 1: safeStrokes });
+          if (room.pointCount - before + after > MAX_ROOM_POINTS) break;
+          room.pointCount = room.pointCount - before + after;
           activeRoom.state.strokesByPage[page] = safeStrokes;
           broadcast(
             activeRoom,
@@ -1261,7 +1713,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
         case 'page:change': {
           const maxPage = Math.max(1, activeRoom.state.document.pageCount);
-          const nextPage = Math.min(maxPage, Math.max(1, Math.floor(msg.page || 1)));
+          const nextPage = Math.min(maxPage, toPage(msg.page) ?? 1);
           activeRoom.state.currentPage = nextPage;
           if (!activeRoom.state.strokesByPage[nextPage]) {
             activeRoom.state.strokesByPage[nextPage] = [];
@@ -1297,6 +1749,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'bg:change': {
+          if (!BACKGROUNDS.has(msg.background)) break;
           activeRoom.state.background = msg.background;
           broadcast(
             activeRoom,
@@ -1307,6 +1760,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'doc:set': {
+          if (!msg.document || typeof msg.document !== 'object' || !DOCUMENT_KINDS.has(msg.document.kind)) {
+            break;
+          }
           let safeWebUrl: string | undefined;
           if (msg.document.kind === 'web-zbook') {
             const validated = sanitizeHttpUrl(msg.document.webUrl);
@@ -1322,19 +1778,34 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
           const safePageUrls = Array.isArray(msg.document.pageUrls)
             ? msg.document.pageUrls
-                .filter((u): u is string => typeof u === 'string' && u.startsWith('/api/rooms/'))
+                .filter((u): u is string => typeof u === 'string' && u.startsWith('/api/rooms/') && u.length <= 300)
                 .slice(0, MAX_ARCHIVE_PAGES)
             : undefined;
 
           const computedCount =
             msg.document.kind === 'gallery' && safePageUrls && safePageUrls.length > 0
               ? safePageUrls.length
-              : Math.max(1, Math.min(MAX_DOCUMENT_PAGES, Math.floor(msg.document.pageCount || 1)));
+              : Math.floor(clampNumber(msg.document.pageCount, 1, MAX_DOCUMENT_PAGES, 1));
 
+          // Only known fields are kept, so a document cannot smuggle large or odd data into the room.
+          const fileUrl =
+            typeof msg.document.fileUrl === 'string' &&
+            msg.document.fileUrl.startsWith('/api/rooms/') &&
+            msg.document.fileUrl.length <= 300
+              ? msg.document.fileUrl
+              : undefined;
           const nextDoc: RoomDocument = {
-            ...msg.document,
-            name: sanitizeFileName(msg.document.name || 'Belge'),
+            id:
+              typeof msg.document.id === 'string' && msg.document.id.length > 0
+                ? msg.document.id.slice(0, 80)
+                : `doc-${Date.now()}`,
+            kind: msg.document.kind,
+            name: sanitizeFileName(String(msg.document.name || 'Belge')),
             pageCount: computedCount,
+            fileUrl,
+            mimeType:
+              typeof msg.document.mimeType === 'string' ? msg.document.mimeType.slice(0, 80) : undefined,
+            pageAspectRatios: sanitizeAspectMap(msg.document.pageAspectRatios),
             pageUrls: safePageUrls,
             webUrl: safeWebUrl,
             aspectRatio:
@@ -1345,6 +1816,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           activeRoom.state.document = nextDoc;
           activeRoom.state.currentPage = 1;
           activeRoom.state.strokesByPage = { 1: [] };
+          room.pointCount = 0;
           activeRoom.state.viewport = {
             ...activeRoom.state.viewport,
             zoom: 1,
@@ -1367,7 +1839,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'doc:append-page': {
-          if (typeof msg.pageUrl !== 'string' || !msg.pageUrl.startsWith('/api/rooms/')) {
+          if (typeof msg.pageUrl !== 'string' || !msg.pageUrl.startsWith('/api/rooms/') || msg.pageUrl.length > 300) {
             break;
           }
           const currentDoc = activeRoom.state.document;
@@ -1381,7 +1853,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           const nextUrls = [...existingUrls, msg.pageUrl].slice(0, MAX_ARCHIVE_PAGES);
           const nextPageNum = nextUrls.length;
           const nextRatios = { ...(currentDoc.pageAspectRatios || {}) };
-          if (msg.aspectRatio && Number.isFinite(msg.aspectRatio) && msg.aspectRatio > 0.2) {
+          if (msg.aspectRatio && Number.isFinite(msg.aspectRatio) && msg.aspectRatio > 0.2 && msg.aspectRatio < 5) {
             nextRatios[nextPageNum] = msg.aspectRatio;
           }
 
@@ -1391,7 +1863,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             name:
               existingUrls.length > 0
                 ? currentDoc.name
-                : sanitizeFileName(msg.name || 'Z-Kitap Sayfaları'),
+                : sanitizeFileName(String(msg.name || 'Z-Kitap Sayfaları')),
             pageCount: nextPageNum,
             pageUrls: nextUrls,
             aspectRatio: nextRatios[nextPageNum] || currentDoc.aspectRatio || 4 / 3,
@@ -1400,6 +1872,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           if (existingUrls.length === 0) {
             // A new gallery starts clean; ink from the previous document must not carry over.
             activeRoom.state.strokesByPage = {};
+            room.pointCount = 0;
           }
           activeRoom.state.currentPage = nextPageNum;
           if (!activeRoom.state.strokesByPage[nextPageNum]) {
@@ -1416,8 +1889,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'doc:aspect': {
-          if (Number.isFinite(msg.aspectRatio) && msg.aspectRatio > 0.2 && msg.aspectRatio < 5) {
-            const page = Math.max(1, Math.floor(msg.page || 1));
+          const page = toPage(msg.page);
+          if (page && Number.isFinite(msg.aspectRatio) && msg.aspectRatio > 0.2 && msg.aspectRatio < 5) {
             const existingMap = activeRoom.state.document.pageAspectRatios || {};
             activeRoom.state.document = {
               ...activeRoom.state.document,
@@ -1458,8 +1931,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         case 'viewport:update': {
           activeRoom.state.viewport = {
             zoom: Math.min(4, Math.max(1, Number(msg.viewport.zoom) || 1)),
-            panX: Number(msg.viewport.panX) || 0,
-            panY: Number(msg.viewport.panY) || 0,
+            panX: clampNumber(msg.viewport.panX, -50, 50, 0),
+            panY: clampNumber(msg.viewport.panY, -50, 50, 0),
             locked: Boolean(msg.viewport.locked),
           };
           broadcast(
@@ -1489,14 +1962,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
 
         case 'laser:move': {
+          const page = toPage(msg.page);
+          if (!page) break;
           broadcast(
             activeRoom,
             {
               type: 'laser:move',
-              x: msg.x,
-              y: msg.y,
-              page: msg.page,
-              color: msg.color,
+              x: clampNumber(msg.x, -10, 10, 0),
+              y: clampNumber(msg.y, -10, 10, 0),
+              page,
+              color: typeof msg.color === 'string' ? msg.color.slice(0, 40) : '#EF4444',
               senderId: activeClientId,
             },
             activeClientId
@@ -1516,7 +1991,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         case 'rtc:status': {
           activeRoom.state.screenShareActive = Boolean(msg.active);
           activeRoom.state.screenShareSenderId = msg.active ? activeClientId : null;
-          activeRoom.state.screenShareMode = msg.active ? msg.mode : null;
+          activeRoom.state.screenShareMode = msg.active ? (msg.mode === 'camera' ? 'camera' : 'screen') : null;
           broadcast(activeRoom, {
             type: 'rtc:status',
             active: activeRoom.state.screenShareActive,
@@ -1567,23 +2042,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     ws.on('close', () => {
       // If the same device already reconnected on a new socket, this old socket must not
       // remove it (otherwise the board silently stops receiving updates).
-      if (activeRoom && activeClientId && activeRoom.clients.get(activeClientId)?.ws === ws) {
-        activeRoom.clients.delete(activeClientId);
-        // Stop screen share if sender disconnected
-        if (activeRoom.state.screenShareSenderId === activeClientId) {
-          activeRoom.state.screenShareActive = false;
-          activeRoom.state.screenShareSenderId = null;
-          activeRoom.state.screenShareMode = null;
-          broadcast(activeRoom, {
-            type: 'rtc:status',
-            active: false,
-            mode: null,
-            senderId: null,
-          });
-        }
-        const peers = syncPeersList(activeRoom);
-        broadcast(activeRoom, { type: 'peers:updated', peers });
-      }
+      leaveCurrentRoom();
     });
   });
 

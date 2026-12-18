@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, X } from 'lucide-react';
 import { useLanInfo, usePublicOrigin } from '../hooks/usePublicOrigin';
@@ -7,6 +7,10 @@ interface PairingModalProps {
   roomCode: string;
   targetRole: 'tablet' | 'board';
   onClose: () => void;
+  /** One-time token for the QR code: the device that scans it is let in without approval. */
+  pairToken?: string;
+  /** Shown under the addresses, e.g. the list of devices allowed into the room. */
+  footer?: ReactNode;
 }
 
 export function formatRoomCode(code: string): string {
@@ -15,12 +19,14 @@ export function formatRoomCode(code: string): string {
   return `${clean.slice(0, 3)} ${clean.slice(3)}`;
 }
 
-export function PairingModal({ roomCode, targetRole, onClose }: PairingModalProps) {
+export function PairingModal({ roomCode, targetRole, onClose, pairToken, footer }: PairingModalProps) {
   const [qrUrl, setQrUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
 
   const publicOrigin = usePublicOrigin();
-  const shareUrl = `${publicOrigin}/?room=${roomCode}&role=${targetRole}`;
+  const shareUrl = `${publicOrigin}/?room=${roomCode}&role=${targetRole}${
+    pairToken ? `&pair=${encodeURIComponent(pairToken)}` : ''
+  }`;
   const lanInfo = useLanInfo();
   const roomPath = `/?room=${roomCode}&role=${targetRole}`;
   // Other addresses of the board (e.g. Wi-Fi and cable) and the HTTPS address for the live camera.
@@ -59,7 +65,7 @@ export function PairingModal({ roomCode, targetRole, onClose }: PairingModalProp
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-xl p-6"
+        className="w-full max-w-md max-h-[calc(100vh-2rem)] overflow-y-auto rounded-2xl bg-white border border-slate-200 shadow-xl p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
@@ -69,8 +75,8 @@ export function PairingModal({ roomCode, targetRole, onClose }: PairingModalProp
             </h2>
             <p className="mt-1 text-sm text-slate-600">
               {targetRole === 'tablet'
-                ? 'iPad kamerasıyla QR kodu okutun veya 6 haneli oda kodunu girin.'
-                : 'Akıllı tahta tarayıcısında bu bağlantıyı açın veya oda kodunu girin.'}
+                ? 'iPad kamerasıyla QR kodu okutun. Kodu elle girerseniz bağlanmak için onay gerekir.'
+                : 'Akıllı tahta tarayıcısında bu bağlantıyı açın. Kodu elle girerseniz bu tablette onay gerekir.'}
             </p>
           </div>
           <button
@@ -142,6 +148,8 @@ export function PairingModal({ roomCode, targetRole, onClose }: PairingModalProp
             )}
           </div>
         )}
+
+        {footer}
       </div>
     </div>
   );

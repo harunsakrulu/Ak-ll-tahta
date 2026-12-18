@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  AccessDeniedReason,
+  AccessRequest,
   BoardBackground,
   ClientMessage,
   LaserPointer,
@@ -10,8 +12,17 @@ import type {
   ServerMessage,
   Stroke,
   StrokePoint,
+  TrustedDeviceInfo,
   ViewportState,
 } from '../types/sync';
+import {
+  getDeviceCredentials,
+  getOwnerKey,
+  getPairToken,
+  setDeviceCredentials,
+  setPairToken,
+  uploadAuthHeader,
+} from '../lib/roomAuth';
 
 interface HistoryOp {
   added: Stroke[];
@@ -31,6 +42,8 @@ const TRANSIENT_MESSAGES = new Set<ClientMessage['type']>([
   'rtc:request-offer',
   'rtc:status',
   'board:request-share',
+  'auth:decide',
+  'auth:revoke',
 ]);
 
 async function uploadErrorMessage(response: Response, fallback: string): Promise<string> {
@@ -43,19 +56,35 @@ async function uploadErrorMessage(response: Response, fallback: string): Promise
 
 export type ConnectionStatus = 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
+/**
+ * Whether this device may use the room:
+ *  - checking: connected, waiting for the server's answer,
+ *  - granted: in the room,
+ *  - pending: waiting for "Kabul et" on a device already in the room,
+ *  - denied: rejected, removed, or the room cannot be joined (see accessProblem).
+ */
+export type AccessState = 'checking' | 'granted' | 'pending' | 'denied';
+
+export interface QrJoinNotice {
+  clientId: string;
+  deviceLabel: string;
+  role: PeerRole;
+  at: number;
+}
+
+const DENIED_MESSAGES: Record<AccessDeniedReason, string> = {
+  rejected: 'Bağlanma isteği reddedildi.',
+  timeout: 'Bağlanma isteği zamanında onaylanmadı.',
+  revoked: 'Bu cihaz odadan çıkarıldı.',
+  busy: 'Odada onay bekleyen çok fazla cihaz var. Biraz sonra tekrar deneyin.',
+};
+
 interface UseRoomSyncOptions {
   roomCode: string;
   role: PeerRole;
   deviceLabel: string;
   onRtcSignal?: (senderId: string, signal: RtcSignalPayload) => void;
   onRtcRequestOffer?: (senderId: string) => void;
-}
-
-function createClientId(): string {
-  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
-    return crypto.randomUUID().slice(0, 12);
-  }
-  return Math.random().toString(36).slice(2, 14);
 }
 
 function getWebSocketUrl(): string {
@@ -70,7 +99,22 @@ export function useRoomSync({
   onRtcSignal,
   onRtcRequestOffer,
 }: UseRoomSyncOptions) {
-  const clientIdRef = useRef<string>(createClientId());
+  // The server gives each device its id; until then the stored one (or none) is used.
+  const [clientId, setClientId] = useState<string>(
+    () => getDeviceCredentials(roomCode, role)?.clientId ?? ''
+  );
+  const clientIdRef = useRef(clientId);
+  clientIdRef.current = clientId;
+  const [access, setAccess] = useState<AccessState>('checking');
+  const [accessProblem, setAccessProblem] = useState<string | null>(null);
+  const [pendingRequests, setPendingRequests] = useState<AccessRequest[]>([]);
+  const [trustedDevices, setTrustedDevices] = useState<TrustedDeviceInfo[]>([]);
+  const [pairToken, setPairTokenState] = useState<string>('');
+  const [snapKey, setSnapKey] = useState<string>('');
+  const [isOwner, setIsOwner] = useState(false);
+  const [qrJoinNotice, setQrJoinNotice] = useState<QrJoinNotice | null>(null);
+  // Bumped by retryAccess() to connect again after being turned away.
+  const [attempt, setAttempt] = useState(0);
   const wsRef = useRef<WebSocket | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const pingTimerRef = useRef<number | null>(null);
@@ -130,7 +174,11 @@ export function useRoomSync({
     // Each run of this effect owns its sockets; a later run (new room code) must not
     // be disturbed by callbacks from an older socket.
     let disposed = false;
+    // Set when the server turned this device away; reconnecting would only ask again and again.
+    let stopped = false;
     let lastMessageAt = Date.now();
+    setAccess('checking');
+    setAccessProblem(null);
 
     const clearTimers = () => {
       if (pingTimerRef.current) {
@@ -144,7 +192,7 @@ export function useRoomSync({
     };
 
     const scheduleReconnect = () => {
-      if (disposed) return;
+      if (disposed || stopped) return;
       clearTimers();
       reconnectAttemptRef.current += 1;
       setStatus('reconnecting');
@@ -182,12 +230,15 @@ export function useRoomSync({
         setStatus('connected');
         setErrorMessage(null);
 
+        const credentials = getDeviceCredentials(roomCode, role);
         const joinMessage: ClientMessage = {
           type: 'join',
           roomCode,
           role,
-          clientId: clientIdRef.current,
           deviceLabel,
+          auth: credentials ?? undefined,
+          ownerKey: getOwnerKey(roomCode) ?? undefined,
+          pairToken: getPairToken(roomCode) ?? undefined,
         };
         ws.send(JSON.stringify(joinMessage));
 
@@ -406,7 +457,63 @@ export function useRoomSync({
             setBoardShareRequested(true);
             break;
 
+          case 'auth:session':
+            if (msg.secret) {
+              setDeviceCredentials(roomCode, role, { clientId: msg.clientId, secret: msg.secret });
+            }
+            // A QR token works once; this device does not need it any more.
+            setPairToken(roomCode, null);
+            clientIdRef.current = msg.clientId;
+            setClientId(msg.clientId);
+            setIsOwner(msg.owner);
+            setSnapKey(msg.snapKey);
+            setPairTokenState(msg.pairToken);
+            setAccess('granted');
+            setAccessProblem(null);
+            break;
+
+          case 'auth:pending':
+            // Whatever was stored did not let us in; it will be replaced once approved.
+            setDeviceCredentials(roomCode, role, null);
+            setPairToken(roomCode, null);
+            setAccess('pending');
+            break;
+
+          case 'auth:denied':
+            stopped = true;
+            if (msg.reason === 'revoked') setDeviceCredentials(roomCode, role, null);
+            setAccess('denied');
+            setAccessProblem(DENIED_MESSAGES[msg.reason] ?? DENIED_MESSAGES.rejected);
+            break;
+
+          case 'auth:requests':
+            setPendingRequests(msg.requests);
+            break;
+
+          case 'auth:devices':
+            setTrustedDevices(msg.devices);
+            break;
+
+          case 'auth:pairing':
+            setPairTokenState(msg.pairToken);
+            break;
+
+          case 'auth:joined':
+            setQrJoinNotice({
+              clientId: msg.clientId,
+              deviceLabel: msg.deviceLabel,
+              role: msg.role,
+              at: Date.now(),
+            });
+            break;
+
           case 'error':
+            if (msg.code === 'room-not-found' || msg.code === 'rate-limited') {
+              stopped = true;
+              setAccess('denied');
+              setAccessProblem(msg.message);
+              break;
+            }
             setErrorMessage(msg.message);
             break;
         }
@@ -414,7 +521,8 @@ export function useRoomSync({
 
       ws.onclose = () => {
         if (wsRef.current !== ws) return;
-        if (disposed) {
+        if (disposed || stopped) {
+          clearTimers();
           setStatus('disconnected');
           return;
         }
@@ -428,7 +536,7 @@ export function useRoomSync({
 
     // Reconnect immediately when the device comes back online or the tab becomes visible.
     const reconnectNow = () => {
-      if (disposed) return;
+      if (disposed || stopped) return;
       const ws = wsRef.current;
       if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
         return;
@@ -456,7 +564,7 @@ export function useRoomSync({
       if (ws) dropSocket(ws);
       setStatus('disconnected');
     };
-  }, [roomCode, role, deviceLabel, updateRoomState]);
+  }, [roomCode, role, deviceLabel, updateRoomState, attempt]);
 
   // Clear stale laser dot automatically if pointer stops moving
   useEffect(() => {
@@ -722,6 +830,7 @@ export function useRoomSync({
         headers: {
           'Content-Type': mimeType,
           'X-File-Name': encodeURIComponent(fileName),
+          ...uploadAuthHeader(getDeviceCredentials(roomCode, role)),
         },
         body: file,
       });
@@ -738,7 +847,7 @@ export function useRoomSync({
         size: number;
       };
     },
-    [roomCode]
+    [roomCode, role]
   );
 
   const uploadZBookArchive = useCallback(
@@ -749,6 +858,7 @@ export function useRoomSync({
           // Browsers report .cbz/.zip with many different types; the server sniffs the archive itself.
           'Content-Type': 'application/zip',
           'X-File-Name': encodeURIComponent(file.name),
+          ...uploadAuthHeader(getDeviceCredentials(roomCode, role)),
         },
         body: file,
       });
@@ -763,8 +873,30 @@ export function useRoomSync({
         pageUrls: string[];
       };
     },
-    [roomCode]
+    [roomCode, role]
   );
+
+  const decideAccess = useCallback(
+    (requestId: string, accept: boolean) => {
+      setPendingRequests((list) => list.filter((r) => r.requestId !== requestId));
+      sendMessage({ type: 'auth:decide', requestId, accept });
+    },
+    [sendMessage]
+  );
+
+  const revokeDevice = useCallback(
+    (targetId: string) => {
+      setTrustedDevices((list) => list.filter((d) => d.clientId !== targetId));
+      sendMessage({ type: 'auth:revoke', clientId: targetId });
+    },
+    [sendMessage]
+  );
+
+  const retryAccess = useCallback(() => {
+    setAttempt((n) => n + 1);
+  }, []);
+
+  const dismissQrJoinNotice = useCallback(() => setQrJoinNotice(null), []);
 
   const requestBoardShare = useCallback(() => {
     sendMessage({ type: 'board:request-share' });
@@ -780,8 +912,20 @@ export function useRoomSync({
   const canRedo = historyVersion >= 0 && (redoStackRef.current[currentPage]?.length ?? 0) > 0;
 
   return {
-    clientId: clientIdRef.current,
+    clientId,
     status,
+    access,
+    accessProblem,
+    pendingRequests,
+    trustedDevices,
+    pairToken,
+    snapKey,
+    isOwner,
+    qrJoinNotice,
+    decideAccess,
+    revokeDevice,
+    retryAccess,
+    dismissQrJoinNotice,
     roomState,
     laser,
     errorMessage,
