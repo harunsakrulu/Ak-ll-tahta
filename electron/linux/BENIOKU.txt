@@ -8,5 +8,8 @@ Tahta açıldığında ekranda bir QR kod, 6 haneli oda kodu ve tahtanın adresi
 Tablet (iPad) tahtayla aynı Wi-Fi'ye bağlıyken Kamera uygulamasıyla QR kodu okutun
 ya da Safari'ye ekrandaki adresi yazın (ör. 192.168.1.20:3000).
 
+Flaşla otomatik açılma: flaşın en üst klasörüne "tahtabag.txt" adında boş bir dosya koyun.
+Flaşı takınca TahtaBağ açılır ve QR görünür, çıkarınca kapanır. İstemezseniz: sh kur.sh --flassiz
+
 Kısayollar: F11 tam ekran, F5 yenile, Ctrl+Q kapat.
 Ayrıntılı kılavuz: depodaki docs/PARDUS-ETAP.md

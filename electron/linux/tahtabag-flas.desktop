@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=TahtaBağ flaş bekçisi
+Comment=TahtaBağ işaretli USB bellek takılınca TahtaBağ'ı açar
+Exec=/opt/TahtaBag/tahtabag-flas-bekcisi.sh
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

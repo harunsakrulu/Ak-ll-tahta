@@ -120,6 +120,16 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
   // Show the large welcoming QR pairing card until an iPad joins or content appears
   const showWelcomeOverlay = !compact && !dismissedWelcome && tabletCount === 0 && !hasContent;
 
+  // The desktop app asks for the QR when the teacher's TahtaBağ USB stick is plugged in.
+  useEffect(() => {
+    if (compact) return;
+    const onShowQr = () => {
+      if (!showWelcomeOverlay) setShowPairingModal(true);
+    };
+    window.addEventListener('tahtabag:show-qr', onShowQr);
+    return () => window.removeEventListener('tahtabag:show-qr', onShowQr);
+  }, [compact, showWelcomeOverlay]);
+
   return (
     <div
       ref={containerRef}

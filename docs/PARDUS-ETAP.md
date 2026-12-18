@@ -83,6 +83,39 @@ iPad'deki eski bağlantıyı silip yeni QR'ı okutun.
 
 Kısayollar: **F11** tam ekran, **F5** yenile, **Ctrl+Q** kapat.
 
+## Flaşı takınca otomatik açılma
+
+TahtaBağ, öğretmenin USB belleği takılınca kendiliğinden açılıp QR'ı gösterebilir.
+Tahta kilidini açtığınız ETAP flaşını kullanabilirsiniz; ayrı bir flaş gerekmez.
+
+**Flaşı hazırlama (bir kez):** Flaşı herhangi bir bilgisayara takın ve **en üst klasörüne**
+`tahtabag.txt` adında boş bir dosya koyun (Not Defteri'nde boş belge → bu adla kaydet).
+Dosyanın içi önemli değildir, adı yeterlidir. Flaştaki başka hiçbir dosyaya dokunmayın.
+
+**Nasıl çalışır:**
+- Tahtada oturum açıkken küçük bir bekçi (`tahtabag-flas-bekcisi.sh`) iki saniyede bir
+  takılı belleklerin en üst klasöründe `tahtabag.txt` adını arar.
+- Bulunca TahtaBağ açılır; zaten açıksa öne gelir ve QR penceresi açılır.
+- Flaş çıkarılınca TahtaBağ kapanır: çizimler kaydedilir, iPad'lerin bağlantısı kesilir.
+  Ertesi derste aynı oda kodu ve QR gelir.
+- Bekçi flaştan hiçbir program çalıştırmaz, hiçbir dosyayı okumaz, değiştirmez ya da
+  kopyalamaz. ETAP kilit anahtarı dosyasına dokunmaz; tahtanın kilidi her zamanki gibi çalışır.
+
+**Kurulum:**
+- `.deb` ile kurulduysa bekçi bütün öğretmen hesaplarında kendiliğinden başlar
+  (`/etc/xdg/autostart`). Bu kurulum yönetici (etapadmin) şifresi ister. Kurduktan sonra
+  oturumu bir kez kapatıp açın.
+- `kur.sh` ile kurulduysa bekçi yalnızca o kullanıcı için kurulur ve hemen başlar,
+  şifre gerekmez. İstemiyorsanız kurulumu `sh kur.sh --flassiz` ile yapın.
+
+**Kapatmak için:** `kur.sh` kurulumunda `~/.config/autostart/tahtabag-flas.desktop`
+dosyasını silin ve oturumu kapatıp açın. `.deb` kurulumunda Ayarlar → Başlangıç
+Uygulamaları'ndan "TahtaBağ flaş bekçisi"ni kapatın.
+
+Sınır: Gerçek bir ETAP tahtasında henüz denenmedi. Bekçi, flaşın `/media/<kullanıcı>/`
+altına bağlandığını varsayar (Pardus'ta öyle). ETAP flaşı başka bir yere bağlıyorsa ya da kilit
+programı flaşı oturuma bağlamıyorsa bekçi flaşı görmez; o durumda TahtaBağ'ı simgeden açın.
+
 ## iPad tahtaya bağlanamıyorsa
 
 Okul Wi-Fi'si bazen aynı ağdaki cihazların birbirini görmesini engeller (istemci yalıtımı).
@@ -137,6 +170,9 @@ Aynı yerel ağa bağlı bir tahta (ya da Pardus/Debian yüklü bir bilgisayar) 
 6. Güvenli adresle (yukarıdaki bölüm) canlı belge kamerasını deneyin.
 7. İnternet kablosunu çıkarıp / Wi-Fi'nin internetini kesip 2-4. adımları tekrarlayın.
 8. Okul Wi-Fi'sinde bağlanmazsa telefon erişim noktasıyla deneyin.
+9. Flaşın en üst klasörüne `tahtabag.txt` koyup takın. TahtaBağ açılmalı ve QR görünmeli.
+   Flaşı çıkarın, TahtaBağ kapanmalı. Tahtanın kilidi bundan etkilenmemeli.
+   Açılmazsa terminalde `ls /media/$USER` yazın ve flaşın orada görünüp görünmediğini not edin.
 
 Bir adım çalışmazsa tahtada `Ctrl+Alt+T` ile terminal açıp uygulamayı terminalden başlatın,
 ekrana düşen hatayı not edin:
