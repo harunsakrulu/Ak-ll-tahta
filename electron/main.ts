@@ -27,15 +27,39 @@ let server: ServerModule.RunningServer | null = null;
 let serverModule: typeof ServerModule | null = null;
 let appOrigin = '';
 
+// Flaş bekçisinin (tahtabag-flas-bekcisi.sh) gönderdiği bayraklar.
+const USB_INSERTED = '--flas-takildi';
+const USB_REMOVED = '--flas-cikarildi';
+
+function showQrOnBoard(): void {
+  if (!mainWindow) return;
+  const send = () => {
+    void mainWindow?.webContents
+      .executeJavaScript("window.dispatchEvent(new CustomEvent('tahtabag:show-qr'))")
+      .catch(() => undefined);
+  };
+  if (mainWindow.webContents.isLoading()) mainWindow.webContents.once('did-finish-load', send);
+  else send();
+}
+
 if (!app.requestSingleInstanceLock()) {
-  // Uygulama zaten açık: ikinci kez açılınca mevcut pencere öne gelir.
+  // Uygulama zaten açık: bayraklar açık olana iletilir, bu kopya kapanır.
   app.quit();
+} else if (process.argv.includes(USB_REMOVED)) {
+  // Flaş çıkarıldı ama TahtaBağ açık değil: açmadan çık.
+  app.exit(0);
 } else {
-  app.on('second-instance', () => {
+  app.on('second-instance', (_event, argv) => {
+    if (argv.includes(USB_REMOVED)) {
+      // Flaş çıkarıldı: ders bitti, uygulama kapanır (oda kaydedilir, tabletlerin bağlantısı kesilir).
+      app.quit();
+      return;
+    }
     if (!mainWindow) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
+    if (argv.includes(USB_INSERTED)) showQrOnBoard();
   });
   app.whenReady().then(start).catch((err) => {
     dialog.showErrorBox('TahtaBağ başlatılamadı', String(err?.stack || err));

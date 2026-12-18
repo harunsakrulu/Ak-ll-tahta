@@ -13,7 +13,7 @@ fi
 echo "TahtaBağ kuruluyor: $HEDEF"
 mkdir -p "$HEDEF"
 cp -R "$KAYNAK/." "$HEDEF/"
-chmod +x "$HEDEF/tahtabag" "$HEDEF/tahtabag-baslat.sh"
+chmod +x "$HEDEF/tahtabag" "$HEDEF/tahtabag-baslat.sh" "$HEDEF/tahtabag-flas-bekcisi.sh"
 
 KISAYOL="[Desktop Entry]
 Type=Application
@@ -44,4 +44,24 @@ if [ -n "$MASAUSTU" ] && [ -d "$MASAUSTU" ]; then
 fi
 
 update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+
+# Flaş bekçisi: kökünde tahtabag.txt olan USB bellek takılınca TahtaBağ'ı açar.
+# İstemezseniz kurulumu  sh kur.sh --flassiz  ile yapın.
+if [ "$1" != "--flassiz" ]; then
+  mkdir -p "$HOME/.config/autostart"
+  printf '%s' "[Desktop Entry]
+Type=Application
+Name=TahtaBağ flaş bekçisi
+Comment=TahtaBağ işaretli USB bellek takılınca TahtaBağ'ı açar
+Exec=\"$HEDEF/tahtabag-flas-bekcisi.sh\"
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+" > "$HOME/.config/autostart/tahtabag-flas.desktop"
+  # Oturumu kapatıp açmadan da çalışsın.
+  nohup "$HEDEF/tahtabag-flas-bekcisi.sh" >/dev/null 2>&1 &
+  echo "Flaş bekçisi açık: kökünde tahtabag.txt olan bellek takılınca TahtaBağ açılır."
+else
+  rm -f "$HOME/.config/autostart/tahtabag-flas.desktop"
+fi
 echo "Kurulum tamam. Uygulamalar menüsünde ya da masaüstünde TahtaBağ simgesine dokunun."

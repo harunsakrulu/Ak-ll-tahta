@@ -16,6 +16,7 @@ module.exports = {
   extraFiles: [
     { from: 'electron/linux/kur.sh', to: 'kur.sh' },
     { from: 'electron/linux/tahtabag-baslat.sh', to: 'tahtabag-baslat.sh' },
+    { from: 'electron/linux/tahtabag-flas-bekcisi.sh', to: 'tahtabag-flas-bekcisi.sh' },
     { from: 'electron/linux/BENIOKU.txt', to: 'BENIOKU.txt' },
     { from: 'public/pwa-512x512.png', to: 'tahtabag.png' },
   ],
@@ -39,6 +40,10 @@ module.exports = {
         StartupWMClass: 'TahtaBag',
       },
     },
+  },
+  deb: {
+    // Flaş bekçisi her öğretmen oturumunda kendiliğinden başlar.
+    fpm: ['electron/linux/tahtabag-flas.desktop=/etc/xdg/autostart/tahtabag-flas.desktop'],
   },
   artifactName: 'tahtabag-${version}-${arch}.${ext}',
   publish: null,
