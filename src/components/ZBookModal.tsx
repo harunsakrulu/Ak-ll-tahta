@@ -10,6 +10,7 @@ import {
   Smartphone,
   X,
 } from 'lucide-react';
+import { useEscape } from '../hooks/useEscape';
 import { usePublicOrigin } from '../hooks/usePublicOrigin';
 
 interface ZBookModalProps {
@@ -58,6 +59,8 @@ export function ZBookModal({
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [testingSnap, setTestingSnap] = useState(false);
   const [snapTestFeedback, setSnapTestFeedback] = useState<string | null>(null);
+
+  useEscape(onClose);
 
   const archiveInputRef = useRef<HTMLInputElement | null>(null);
   const multiImageInputRef = useRef<HTMLInputElement | null>(null);

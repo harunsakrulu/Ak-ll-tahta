@@ -146,7 +146,8 @@ export default function App() {
   const handleStartBoard = useCallback(async () => {
     const roomCode = await createRoom();
     if (!roomCode) {
-      setNotice(STATIC_SITE ? STATIC_SITE_NOTICE : OFFLINE_FALLBACK_NOTICE);
+      // The site's landing page already explains this; a notice would only cover the pairing window.
+      if (!STATIC_SITE) setNotice(OFFLINE_FALLBACK_NOTICE);
       navigate({ view: 'offline-board' });
       return;
     }
@@ -248,6 +249,7 @@ export default function App() {
         onStartOfflineTablet={() => navigate({ view: 'offline-tablet' })}
         onStartOfflineBoard={() => navigate({ view: 'offline-board' })}
         busy={busy}
+        staticSite={STATIC_SITE}
       />
     );
   }

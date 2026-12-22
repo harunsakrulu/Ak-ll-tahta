@@ -1,6 +1,8 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import QRCode from 'qrcode';
-import { Check, Copy, X } from 'lucide-react';
+import { isLocalOrigin } from '../lib/api';
+import { Check, Copy, WifiOff, X } from 'lucide-react';
+import { useEscape } from '../hooks/useEscape';
 import { useLanInfo, usePublicOrigin } from '../hooks/usePublicOrigin';
 
 interface PairingModalProps {
@@ -19,9 +21,27 @@ export function formatRoomCode(code: string): string {
   return `${clean.slice(0, 3)} ${clean.slice(3)}`;
 }
 
+/** Without a network address the QR would point the tablet at itself. */
+export function NoNetworkWarning({ className = '' }: { className?: string }) {
+  return (
+    <div
+      role="alert"
+      className={`rounded-xl bg-amber-50 border border-amber-300 px-4 py-3 text-sm text-amber-900 flex items-start gap-2.5 ${className}`}
+    >
+      <WifiOff className="w-4 h-4 mt-0.5 shrink-0" />
+      <span>
+        Bu tahta bir ağa bağlı değil, tablet QR ile bağlanamaz. Tahtayı Wi-Fi&apos;ye ya da telefonunuzun
+        erişim noktasına bağlayın; adres kendiliğinden gelir.
+      </span>
+    </div>
+  );
+}
+
 export function PairingModal({ roomCode, targetRole, onClose, pairToken, footer }: PairingModalProps) {
   const [qrUrl, setQrUrl] = useState<string>('');
   const [copied, setCopied] = useState(false);
+
+  useEscape(onClose);
 
   const publicOrigin = usePublicOrigin();
   const shareUrl = `${publicOrigin}/?room=${roomCode}&role=${targetRole}${
@@ -65,7 +85,7 @@ export function PairingModal({ roomCode, targetRole, onClose, pairToken, footer 
       onClick={onClose}
     >
       <div
-        className="w-full max-w-md max-h-[calc(100vh-2rem)] overflow-y-auto rounded-2xl bg-white border border-slate-200 shadow-xl p-6"
+        className="w-full max-w-md max-h-full overflow-y-auto rounded-2xl bg-white border border-slate-200 shadow-xl p-6"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-start justify-between gap-4">
@@ -88,6 +108,8 @@ export function PairingModal({ roomCode, targetRole, onClose, pairToken, footer 
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {isLocalOrigin(publicOrigin) && <NoNetworkWarning className="mt-4" />}
 
         <div className="mt-5 flex flex-col items-center rounded-xl bg-slate-50 border border-slate-200 p-5">
           {qrUrl ? (

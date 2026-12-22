@@ -22,7 +22,13 @@ import type {
   StrokePoint,
   StrokeTool,
 } from './src/types/sync.ts';
-import { RoomStore, isValidFileId, isValidRoomCode, type PersistedRoom } from './server/persistence.ts';
+import {
+  RoomStore,
+  isValidFileId,
+  isValidRoomCode,
+  type PersistedRoom,
+  type SavedNotebook,
+} from './server/persistence.ts';
 import { AttemptLimiter, RoomAuth, type TrustedDevice } from './server/auth.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -65,6 +71,8 @@ interface RoomSession {
   /** Number of ink points stored in the room, kept within MAX_ROOM_POINTS. */
   pointCount: number;
   files: Map<string, StoredFile>;
+  /** The whiteboard notebook, set aside while a book or picture is open, so its notes are not lost. */
+  notebook: SavedNotebook | null;
   totalFileBytes: number;
   lastActivity: number;
   /** Pending debounced save to disk, if any. */
@@ -254,6 +262,7 @@ function toPersistedRoom(session: RoomSession): PersistedRoom {
     files: Array.from(session.files.values())
       .filter((f) => !f.buffer)
       .map(({ id, name, mimeType, size, uploadedAt }) => ({ id, name, mimeType, size, uploadedAt })),
+    notebook: session.notebook ?? undefined,
     auth: session.auth.toPersisted(),
   };
 }
@@ -344,8 +353,10 @@ function getRoom(roomCode: string): RoomSession | null {
     clients: new Map(),
     auth: RoomAuth.fromPersisted(persisted.auth),
     pending: new Map(),
-    pointCount: countRoomPoints(persisted.state.strokesByPage),
+    pointCount:
+      countRoomPoints(persisted.state.strokesByPage) + countRoomPoints(persisted.notebook?.strokesByPage ?? {}),
     files,
+    notebook: persisted.notebook ?? null,
     totalFileBytes,
     lastActivity: Number(persisted.lastActivity) || Date.now(),
     saveTimer: null,
@@ -377,6 +388,7 @@ function createRoom(roomCode: string): { session: RoomSession; ownerKey: string 
     pending: new Map(),
     pointCount: 0,
     files: new Map(),
+    notebook: null,
     totalFileBytes: 0,
     lastActivity: Date.now(),
     saveTimer: null,
@@ -386,6 +398,32 @@ function createRoom(roomCode: string): { session: RoomSession; ownerKey: string 
   rooms.set(roomCode, session);
   scheduleSave(session);
   return { session, ownerKey };
+}
+
+/**
+ * Opens another document on page 1. Whiteboard notes are set aside first and come back when the
+ * whiteboard is opened again; ink on books and pictures goes away with them.
+ */
+function openDocument(session: RoomSession, document: RoomDocument): void {
+  const { state } = session;
+  if (state.document.kind === 'whiteboard') {
+    const hasNotes =
+      state.document.pageCount > 1 || Object.values(state.strokesByPage).some((list) => list.length > 0);
+    session.notebook = hasNotes
+      ? { document: state.document, currentPage: state.currentPage, strokesByPage: state.strokesByPage }
+      : null;
+  }
+  if (document.kind === 'whiteboard' && session.notebook) {
+    state.document = session.notebook.document;
+    state.currentPage = session.notebook.currentPage;
+    state.strokesByPage = session.notebook.strokesByPage;
+    session.notebook = null;
+  } else {
+    state.document = document;
+    state.currentPage = 1;
+    state.strokesByPage = { 1: [] };
+  }
+  session.pointCount = countRoomPoints(state.strokesByPage) + countRoomPoints(session.notebook?.strokesByPage ?? {});
 }
 
 function syncPeersList(session: RoomSession): ConnectedPeer[] {
@@ -710,6 +748,31 @@ function extractImageFromMultipart(raw: Buffer, contentType: string): Buffer | n
   return null;
 }
 
+/** Unpacks one archive entry, giving up as soon as it grows past `maxBytes` (zip bombs). */
+function readZipEntry(entry: JSZip.JSZipObject, maxBytes: number): Promise<Buffer | null> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const stream = entry.nodeStream();
+    stream.on('data', (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > maxBytes) {
+        stream.pause();
+        stream.removeAllListeners('data');
+        chunks.length = 0;
+        resolve(null);
+        return;
+      }
+      chunks.push(chunk);
+    });
+    stream.on('end', () => resolve(Buffer.concat(chunks)));
+    stream.on('error', reject);
+  });
+}
+
+// Virtual adapters (Docker, virtual machines, VPNs) cannot be reached by a tablet; list them last.
+const VIRTUAL_INTERFACE_RE = /^(docker|br-|veth|virbr|vmnet|vboxnet|tun|tap|tailscale|wg|zt)/i;
+
 // Periodic cleanup of inactive rooms to keep memory bounded.
 // With persistence on, idle rooms are written to disk and can be loaded again later.
 setInterval(() => {
@@ -813,8 +876,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   // 1-tap instant screenshot receiver for Apple Shortcuts (Kestirmeler) / external Z-Kitap apps
   app.post(
     '/api/rooms/:code/quick-snap',
-    express.raw({ type: () => true, limit: MAX_QUICK_SNAP_BYTES }),
-    async (req, res) => {
+    // The key is checked before the picture is read.
+    (req, res, next) => {
       const ip = clientIp(req);
       if (!checkSnapRateLimit(ip) || failedAttempts.isBlocked(ip)) {
         res.status(429).json({ error: 'Çok fazla istek gönderildi. Lütfen birkaç saniye bekleyin.' });
@@ -839,6 +902,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         });
         return;
       }
+      res.locals.session = session;
+      next();
+    },
+    express.raw({ type: () => true, limit: MAX_QUICK_SNAP_BYTES }),
+    async (req, res) => {
+      const session = res.locals.session as RoomSession;
+      const code = session.state.roomCode;
 
       const rawBody = req.body;
       if (!Buffer.isBuffer(rawBody) || rawBody.length === 0) {
@@ -924,7 +994,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           session.state.strokesByPage[nextPage] = [];
         }
       } else {
-        session.state.document = {
+        openDocument(session, {
           id: `quick-snap-${Date.now()}`,
           kind: 'gallery',
           name: 'Z-Kitap Anlık Aktarım',
@@ -932,10 +1002,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           pageUrls: [pageUrl],
           aspectRatio: safeAspect,
           pageAspectRatios: { 1: safeAspect },
-        };
-        session.state.currentPage = 1;
-        session.state.strokesByPage = { 1: [] };
-        session.pointCount = 0;
+        });
       }
 
       session.state.viewport = {
@@ -971,7 +1038,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   app.use(express.json({ limit: '2mb' }));
 
-  // Create a fresh pairing room
   // Create a fresh pairing room. The owner key is shown only here: keep it to get back in.
   app.post('/api/rooms', (req, res) => {
     if (!roomCreations.hit(clientIp(req))) {
@@ -988,7 +1054,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const interfaces = os.networkInterfaces();
     const urls: string[] = [];
     const httpsUrls: string[] = [];
-    for (const entries of Object.values(interfaces)) {
+    const ordered = Object.entries(interfaces).sort(
+      ([a], [b]) => Number(VIRTUAL_INTERFACE_RE.test(a)) - Number(VIRTUAL_INTERFACE_RE.test(b))
+    );
+    for (const [, entries] of ordered) {
       if (!entries) continue;
       for (const info of entries) {
         if (
@@ -1023,33 +1092,35 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   /**
    * Uploads need a device that is in the room: the X-Tahta-Auth header carries "id.secret".
-   * Returns the room, or null after answering with an error.
+   * Runs before the body is read, so strangers cannot fill the board's memory with big files.
    */
-  const authorizeUpload = (req: express.Request, res: express.Response): RoomSession | null => {
+  const authorizeUpload: express.RequestHandler = (req, res, next) => {
     const ip = clientIp(req);
     if (failedAttempts.isBlocked(ip)) {
       res.status(429).json({ error: TOO_MANY_ATTEMPTS });
-      return null;
+      return;
     }
     const code = normalizeRoomCode(req.params.code || '');
     const session = code.length === 6 ? getRoom(code) : null;
     if (!session) {
       failedAttempts.hit(ip);
       res.status(404).json({ error: ROOM_NOT_FOUND });
-      return null;
+      return;
     }
     const [id, secret] = String(req.headers['x-tahta-auth'] || '').split('.');
     if (!session.auth.verifyDevice(id, secret)) {
       failedAttempts.hit(ip);
       res.status(403).json({ error: 'Bu cihaz odaya bağlı değil. Sayfayı yenileyip tekrar bağlanın.' });
-      return null;
+      return;
     }
-    return session;
+    res.locals.session = session;
+    next();
   };
 
   // Upload a PDF book or image page to a room
   app.post(
     '/api/rooms/:code/upload',
+    authorizeUpload,
     express.raw({
       type: (req) => {
         const ct = (req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
@@ -1058,8 +1129,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       limit: MAX_UPLOAD_BYTES,
     }),
     async (req, res) => {
-      const session = authorizeUpload(req, res);
-      if (!session) return;
+      const session = res.locals.session as RoomSession;
       const code = session.state.roomCode;
 
       const contentType = (req.headers['content-type'] || '')
@@ -1090,8 +1160,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         }
       }
 
+      // Go by the file's content, not its name: a renamed file would open as a broken page on the board.
+      const isPdf = bodyBuffer.subarray(0, 1024).includes('%PDF-');
+      const mimeType = contentType === 'application/pdf' ? (isPdf ? contentType : null) : detectImageMeta(bodyBuffer)?.mime;
+      if (!mimeType) {
+        res.status(415).json({
+          error:
+            contentType === 'application/pdf'
+              ? 'Bu dosya geçerli bir PDF değil. Dosyayı tablette açıp kontrol edin.'
+              : 'Bu dosya geçerli bir PNG, JPG veya WEBP görseli değil.',
+        });
+        return;
+      }
+
       const fileName = sanitizeFileName(decodedName);
-      const stored = await storeRoomFile(session, fileName, contentType, bodyBuffer);
+      const stored = await storeRoomFile(session, fileName, mimeType, bodyBuffer);
       session.lastActivity = Date.now();
 
       const fileUrl = `/api/rooms/${code}/file/${stored.id}`;
@@ -1099,7 +1182,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         fileId: stored.id,
         fileUrl,
         fileName,
-        mimeType: contentType,
+        mimeType,
         size: bodyBuffer.length,
       });
     }
@@ -1108,6 +1191,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   // Upload and safely unpack a Z-Kitap / EPUB / CBZ / ZIP archive of book pages
   app.post(
     '/api/rooms/:code/upload-zbook',
+    authorizeUpload,
     express.raw({
       // Browsers label .zip/.cbz/.epub files inconsistently (application/x-cbz, application/x-zip...),
       // so accept any type here; JSZip rejects anything that is not really an archive.
@@ -1115,8 +1199,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       limit: MAX_UPLOAD_BYTES,
     }),
     async (req, res) => {
-      const session = authorizeUpload(req, res);
-      if (!session) return;
+      const session = res.locals.session as RoomSession;
       const code = session.state.roomCode;
 
       const bodyBuffer = req.body;
@@ -1175,8 +1258,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
         for (let i = 0; i < limited.length; i++) {
           const item = limited[i];
-          const imgBuffer = await item.entry.async('nodebuffer');
-          if (imgBuffer.length === 0 || imgBuffer.length > MAX_ARCHIVE_SINGLE_IMAGE_BYTES) {
+          const imgBuffer = await readZipEntry(item.entry, MAX_ARCHIVE_SINGLE_IMAGE_BYTES);
+          if (!imgBuffer || imgBuffer.length === 0) {
             continue;
           }
           totalExtractedBytes += imgBuffer.length;
@@ -1264,11 +1347,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     : null;
 
   const handleUpgrade = (request: http.IncomingMessage, socket: import('node:stream').Duplex, head: Buffer) => {
-    const pathname = new URL(request.url || '/', 'http://localhost').pathname;
+    // Not `new URL()`: it throws on addresses like "//", and an exception here would stop the whole server.
+    const pathname = (request.url || '/').split('?')[0];
     if (pathname === '/ws') {
       wss.handleUpgrade(request, socket, head, (ws) => {
         wss.emit('connection', ws, request);
       });
+      return;
+    }
+    if (isProd) {
+      // Nobody else answers upgrades in production; leaving the socket open would leak it.
+      socket.destroy();
+      return;
     }
     // Other paths (e.g. Vite's HMR socket in development) are handled by their own listeners.
   };
@@ -1306,6 +1396,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!fs.existsSync(path.join(distPath, 'index.html'))) {
       console.warn('dist/index.html bulunamadı. Önce "npm run build" çalıştırın.');
     }
+    app.use('/api', (_req, res) => {
+      res.status(404).json({ error: 'Böyle bir adres yok.' });
+    });
     app.use(express.static(distPath));
     app.get('*', (_req, res) => {
       const indexFile = path.join(distPath, 'index.html');
@@ -1316,6 +1409,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
     });
   }
+
+  // Too-large uploads and broken requests get a short JSON answer instead of Express's HTML page.
+  app.use((err: { status?: number }, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    const status = err?.status && err.status >= 400 && err.status < 600 ? err.status : 500;
+    if (status === 500) console.warn('İstek işlenemedi:', err);
+    res.status(status).json({
+      error: status === 413 ? 'Dosya çok büyük.' : 'İstek işlenemedi.',
+    });
+  });
 
   wss.on('connection', (ws, request: http.IncomingMessage) => {
     const ip = clientIp(request);
@@ -1813,10 +1919,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
                 ? msg.document.aspectRatio
                 : 4 / 3,
           };
-          activeRoom.state.document = nextDoc;
-          activeRoom.state.currentPage = 1;
-          activeRoom.state.strokesByPage = { 1: [] };
-          room.pointCount = 0;
+          // Opening the whiteboard while it is already open must not wipe it.
+          if (nextDoc.kind === 'whiteboard' && activeRoom.state.document.kind === 'whiteboard') break;
+          openDocument(activeRoom, nextDoc);
           activeRoom.state.viewport = {
             ...activeRoom.state.viewport,
             zoom: 1,
@@ -1826,7 +1931,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           broadcast(activeRoom, {
             type: 'doc:updated',
             document: activeRoom.state.document,
-            currentPage: 1,
+            currentPage: activeRoom.state.currentPage,
             strokesByPage: activeRoom.state.strokesByPage,
             senderId: activeClientId,
           });
@@ -1857,7 +1962,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             nextRatios[nextPageNum] = msg.aspectRatio;
           }
 
-          activeRoom.state.document = {
+          const nextDoc: RoomDocument = {
             id: existingUrls.length > 0 ? currentDoc.id : `zbook-deck-${Date.now()}`,
             kind: 'gallery',
             name:
@@ -1871,8 +1976,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           };
           if (existingUrls.length === 0) {
             // A new gallery starts clean; ink from the previous document must not carry over.
-            activeRoom.state.strokesByPage = {};
-            room.pointCount = 0;
+            openDocument(activeRoom, nextDoc);
+          } else {
+            activeRoom.state.document = nextDoc;
           }
           activeRoom.state.currentPage = nextPageNum;
           if (!activeRoom.state.strokesByPage[nextPageNum]) {

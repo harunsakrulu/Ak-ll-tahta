@@ -13,6 +13,8 @@ module.exports = {
   // Yerel (native) modül yok; kök projenin node_modules klasörü pakete girmemeli.
   npmRebuild: false,
   asar: false,
+  // Diğer dil dosyaları indirilen paketi büyütür.
+  electronLanguages: ['tr', 'en-US'],
   extraFiles: [
     { from: 'electron/linux/kur.sh', to: 'kur.sh' },
     { from: 'electron/linux/tahtabag-baslat.sh', to: 'tahtabag-baslat.sh' },

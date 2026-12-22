@@ -34,22 +34,31 @@ export function isLocalHostname(hostname: string): boolean {
   return LOCAL_HOSTNAMES.has(hostname);
 }
 
+export function isLocalOrigin(origin: string): boolean {
+  try {
+    return isLocalHostname(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Address that other devices can use to reach this server. When the board PC opens the app
  * as http://localhost, a QR code with "localhost" would point the tablet at itself, so ask
  * the server for its address on the classroom network instead.
+ * Returns null when the server does not answer, so callers keep the address they already had.
  */
-export async function resolvePublicOrigin(): Promise<string> {
+export async function resolvePublicOrigin(): Promise<string | null> {
   const { origin, hostname } = window.location;
   if (!isLocalHostname(hostname)) return origin;
   try {
     const response = await fetchWithTimeout('/api/lan-info', {}, 4000);
-    if (!response.ok) return origin;
+    if (!response.ok) return null;
     const data = (await response.json()) as { lanUrls?: string[] };
     const lanUrl = Array.isArray(data.lanUrls) ? data.lanUrls.find((u) => typeof u === 'string') : undefined;
     return lanUrl || origin;
   } catch {
-    return origin;
+    return null;
   }
 }
 

@@ -11,7 +11,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -28,10 +28,27 @@ jobs:
             release/*.tar.gz
           if-no-files-found: error
           retention-days: 30
-      - name: Sürüme ekle (yalnızca v* etiketlerinde)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+
+  # v1.1.0 gibi bir etiket gönderilince paketler GitHub Releases'e konur; oradan giriş yapmadan inerler.
+  surum:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: linux
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
         with:
+          name: tahtabag-linux
+          path: release
+      - uses: softprops/action-gh-release@v2
+        with:
+          body: |
+            **Yönetici şifreniz yoksa** `.tar.gz` dosyasını indirin, Ev klasörüne çıkartın, çıkan klasörde sağ tıklayıp Terminalde Aç deyin ve `sh kur.sh` yazın.
+
+            **Yönetici şifreniz varsa** `.deb` dosyasını indirip çift tıklayın.
+
+            Ayrıntılar: [kurulum kılavuzu](https://github.com/${{ github.repository }}/blob/main/docs/PARDUS-ETAP.md)
           files: |
             release/*.deb
             release/*.tar.gz

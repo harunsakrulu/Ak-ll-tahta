@@ -14,10 +14,11 @@ import {
 import { useRoomSync } from '../hooks/useRoomSync';
 import { useWebRtcMirror } from '../hooks/useWebRtcMirror';
 import type { DrawTool, RtcSignalPayload } from '../types/sync';
-import { formatRoomCode, PairingModal } from './PairingModal';
+import { formatRoomCode, NoNetworkWarning, PairingModal } from './PairingModal';
 import { SynchronizedStage } from './SynchronizedStage';
 import { AccessGate, AccessRequests, DeviceList } from './AccessPanels';
 import { usePublicOrigin } from '../hooks/usePublicOrigin';
+import { isLocalOrigin } from '../lib/api';
 
 interface SmartboardViewProps {
   roomCode: string;
@@ -118,7 +119,25 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
     Boolean(activeBoardStream);
 
   // Show the large welcoming QR pairing card until an iPad joins or content appears
-  const showWelcomeOverlay = !compact && !dismissedWelcome && tabletCount === 0 && !hasContent;
+  const showWelcomeOverlay = Boolean(state) && !compact && !dismissedWelcome && tabletCount === 0 && !hasContent;
+
+  // Once a tablet joins, the QR window has done its job. Close it: a board with a broken touch screen
+  // and no mouse could not do it by hand.
+  const lastTabletCountRef = useRef(0);
+  useEffect(() => {
+    if (tabletCount > lastTabletCountRef.current) setShowPairingModal(false);
+    lastTabletCountRef.current = tabletCount;
+  }, [tabletCount]);
+
+  // The desktop app opens the board with qr=1: when yesterday's drawings are still there the welcome
+  // card stays away, so show the QR window instead.
+  const startQrHandledRef = useRef(compact);
+  useEffect(() => {
+    if (!state || startQrHandledRef.current) return;
+    startQrHandledRef.current = true;
+    if (new URLSearchParams(window.location.search).get('qr') !== '1') return;
+    if (tabletCount === 0 && !showWelcomeOverlay) setShowPairingModal(true);
+  }, [state, tabletCount, showWelcomeOverlay]);
 
   // The desktop app asks for the QR when the teacher's TahtaBağ USB stick is plugged in.
   useEffect(() => {
@@ -417,6 +436,7 @@ export function SmartboardView({ roomCode, compact = false, onExit }: Smartboard
                   görünecektir.
                 </p>
 
+                {isLocalOrigin(publicOrigin) && <NoNetworkWarning className="mt-4" />}
                 {publicOrigin !== window.location.origin && (
                   <div className="mt-4 rounded-xl bg-sky-50 border border-sky-200 px-4 py-3">
                     <div className="text-xs font-medium text-sky-800">

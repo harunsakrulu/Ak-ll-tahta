@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { after, before, describe, it } from 'node:test';
@@ -456,6 +457,33 @@ describe('TahtaBağ server', () => {
     tablet.close();
   });
 
+  it('keeps the whiteboard notes while another document is open', async () => {
+    const room = await createRoom();
+    const { client: tablet } = await ownerJoin(room, 'tablet');
+    const next = (kind: string) => {
+      tablet.messages = [];
+      tablet.send({ type: 'doc:set', document: { id: `${kind}-${Date.now()}`, kind, name: kind, pageCount: 1, aspectRatio: 1.6 } });
+      return tablet.waitFor((m) => m.type === 'doc:updated');
+    };
+    tablet.send({ type: 'page:add' });
+    await tablet.waitFor((m) => m.type === 'doc:updated');
+    tablet.send({ type: 'stroke:start', stroke: stroke('note', 2) });
+
+    const book = await next('sample-book');
+    assert.deepEqual(book.strokesByPage, { 1: [] });
+    const back = await next('whiteboard');
+    assert.equal(back.currentPage, 2);
+    assert.equal(back.document.pageCount, 2);
+    assert.equal(back.strokesByPage[2][0].id, 'note');
+
+    // Pressing "Tahta" on the whiteboard itself changes nothing.
+    tablet.messages = [];
+    tablet.send({ type: 'doc:set', document: { id: 'again', kind: 'whiteboard', name: 'x', pageCount: 1, aspectRatio: 1.6 } });
+    await sleep(150);
+    assert.equal(tablet.messages.some((m) => m.type === 'doc:updated'), false);
+    tablet.close();
+  });
+
   it('corrects a PDF page count without wiping annotations', async () => {
     const room = await createRoom();
     const { client: tablet } = await ownerJoin(room, 'tablet');
@@ -492,6 +520,38 @@ describe('TahtaBağ server', () => {
     assert.equal(board.client.messages.some((m) => m.type === 'page:changed' && m.page > 2000), false);
     tablet.client.close();
     board.client.close();
+  });
+
+  it('refuses files that are not what their name says', async () => {
+    const room = await createRoom();
+    const tablet = await ownerJoin(room, 'tablet');
+    const upload = (type: string, body: Uint8Array) =>
+      fetch(`${base}/api/rooms/${room.code}/upload`, {
+        method: 'POST',
+        headers: { 'content-type': type, 'x-file-name': 'dosya', ...authHeader(tablet.creds) },
+        body: body as BodyInit,
+      });
+    assert.equal((await upload('application/pdf', new TextEncoder().encode('merhaba'))).status, 415);
+    assert.equal((await upload('image/png', new TextEncoder().encode('merhaba merhaba merhaba'))).status, 415);
+    assert.equal((await upload('application/pdf', new TextEncoder().encode('%PDF-1.7\n'))).status, 200);
+    tablet.client.close();
+  });
+
+  it('skips archive pages that unpack to more than the limit', async () => {
+    const room = await createRoom();
+    const tablet = await ownerJoin(room, 'tablet');
+    const zip = new JSZip();
+    zip.file('1.png', Buffer.alloc(60 * 1024 * 1024));
+    zip.file('2.png', makePng(4, 4));
+    const body = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE' });
+    const res = await fetch(`${base}/api/rooms/${room.code}/upload-zbook`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip', ...authHeader(tablet.creds) },
+      body: body as BodyInit,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(((await res.json()) as { pageCount: number }).pageCount, 1);
+    tablet.client.close();
   });
 
   it('accepts Z-Kitap archives whatever content type the browser sends', async () => {
@@ -545,6 +605,22 @@ describe('TahtaBağ server', () => {
     await sleep(150);
     assert.equal(tablet.messages.some((m) => m.type === 'doc:updated'), false);
     tablet.close();
+  });
+
+  it('survives malformed connection requests', async () => {
+    for (const target of ['//', '/x', 'http://', '*']) {
+      await new Promise<void>((resolve) => {
+        const socket = net.connect(PORT, '127.0.0.1', () =>
+          socket.write(`GET ${target} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n`)
+        );
+        socket.on('error', () => undefined);
+        socket.on('close', () => resolve());
+        socket.resume();
+      });
+    }
+    await createRoom();
+    const unknown = await fetch(`${base}/api/yok`);
+    assert.equal(unknown.status, 404);
   });
 
   it('survives malformed messages', async () => {

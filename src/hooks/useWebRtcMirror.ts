@@ -160,7 +160,11 @@ export function useWebRtcMirror({
   const startCameraShare = useCallback(async () => {
     setRtcError(null);
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
-      setRtcError('Bu cihazda kamera erişimi desteklenmiyor.');
+      setRtcError(
+        window.isSecureContext
+          ? 'Bu cihazda kamera erişimi desteklenmiyor.'
+          : 'Canlı kamera yalnızca güvenli adreste açılır. Tahtadaki "QR Göster" penceresinde yazan https adresini açın ya da "Sayfa Çek" ile fotoğraf gönderin.'
+      );
       return false;
     }
 

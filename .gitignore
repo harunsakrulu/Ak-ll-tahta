@@ -13,3 +13,6 @@ data/
 # Masaüstü paketi (npm run desktop:dist)
 electron-app/
 release/
+
+# vite-plugin-pwa geliştirme çıktısı
+dev-dist/

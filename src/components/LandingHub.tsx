@@ -3,6 +3,7 @@ import {
   ArrowRight,
   BookOpen,
   Camera,
+  Download,
   Monitor,
   PenLine,
   QrCode,
@@ -25,7 +26,11 @@ interface LandingHubProps {
   onStartOfflineTablet: () => void;
   onStartOfflineBoard: () => void;
   busy: boolean;
+  /** The GitHub Pages site: no room server, so room codes and the two-screen demo do not work there. */
+  staticSite?: boolean;
 }
+
+const DOWNLOAD_URL = 'https://github.com/harunsakrulu/Ak-ll-tahta/releases/latest';
 
 export function LandingHub({
   savedRoomCode = '',
@@ -38,6 +43,7 @@ export function LandingHub({
   onStartOfflineTablet,
   onStartOfflineBoard,
   busy,
+  staticSite = false,
 }: LandingHubProps) {
   const isOnline = useOnlineStatus();
   const [codeInput, setCodeInput] = useState(savedRoomCode);
@@ -115,10 +121,10 @@ export function LandingHub({
             <button
               type="button"
               disabled={busy}
-              onClick={() => (isOnline ? void onStartDualPreview() : onStartOfflineTablet())}
+              onClick={() => (isOnline && !staticSite ? void onStartDualPreview() : onStartOfflineTablet())}
               className="min-h-[40px] px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-700 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
             >
-              {isOnline ? 'Çift Ekran Test Et' : 'İnternetsiz Tahtayı Aç'}
+              {isOnline && !staticSite ? 'Çift Ekran Test Et' : 'İnternetsiz Tablet Aç'}
             </button>
           </div>
         </div>
@@ -157,7 +163,9 @@ export function LandingHub({
                       Akıllı Tahta Ekranı
                     </h2>
                     <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-                      Sınıftaki akıllı tahtada açın. QR kod ve 6 haneli oda kodu anında oluşur.
+                      {staticSite
+                        ? 'Sınıftaki akıllı tahtada açın. Tablet tahtadaki QR kodu, tahta da tabletteki yanıtı okur; tahtada kamera gerekir.'
+                        : 'Sınıftaki akıllı tahtada açın. QR kod ve 6 haneli oda kodu anında oluşur.'}
                     </p>
                   </div>
 
@@ -171,7 +179,7 @@ export function LandingHub({
                       <QrCode className="w-4 h-4" />
                       <span>Tahtada Oturum Aç</span>
                     </button>
-                    {savedRoomCode.length === 6 && (
+                    {savedRoomCode.length === 6 && !staticSite && (
                       <button
                         type="button"
                         onClick={() => onStartBoardWithCode(savedRoomCode)}
@@ -193,9 +201,12 @@ export function LandingHub({
                       Apple Tablet (iPad)
                     </h2>
                     <p className="mt-1.5 text-sm text-slate-600 leading-relaxed">
-                      Tahtadaki 6 haneli kodu girerek bağlanın veya yeni oturumu tabletten başlatın.
+                      {staticSite
+                        ? 'Tahtayla aynı Wi-Fi’deyken açın ve tahtadaki QR kodu okutun. Tahta olmadan da PDF açıp çizebilirsiniz.'
+                        : 'Tahtadaki 6 haneli kodu girerek bağlanın veya yeni oturumu tabletten başlatın.'}
                     </p>
 
+                    {!staticSite && (
                     <form onSubmit={(e) => void handleJoinSubmit(e)} className="mt-4 space-y-2.5">
                       <div className="flex items-center gap-2">
                         <input
@@ -219,21 +230,44 @@ export function LandingHub({
                       </div>
                       {codeError && <p className="text-xs text-rose-600">{codeError}</p>}
                     </form>
+                    )}
                   </div>
 
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => void onStartTabletNew()}
+                    onClick={() => (staticSite ? onStartOfflineTablet() : void onStartTabletNew())}
                     className="mt-4 w-full min-h-[40px] rounded-xl border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-semibold transition-colors whitespace-nowrap"
                   >
-                    Yeni Oturumu Tabletten Başlat
+                    {staticSite ? 'Tableti Aç' : 'Yeni Oturumu Tabletten Başlat'}
                   </button>
                 </div>
               </div>
             </div>
 
+            {staticSite && (
+              <div className="lg:col-span-5 rounded-2xl bg-slate-900 text-white p-7 flex flex-col justify-between gap-6">
+                <div>
+                  <p className="text-xs text-slate-400">Pardus ETAP tahtalar için</p>
+                  <h2 className="mt-3 text-2xl font-bold tracking-tight">Tahtaya kurulan sürüm</h2>
+                  <p className="mt-2.5 text-sm text-slate-300 leading-relaxed">
+                    Kamerası olmayan tahtalar için en rahat yol budur. Tahtada QR kod çıkar, tabletin
+                    kamerasıyla okutunca bağlanırsınız. İnternet gerekmez; PDF, Z-Kitap ve belge kamerası da
+                    çalışır.
+                  </p>
+                </div>
+                <a
+                  href={DOWNLOAD_URL}
+                  className="w-full min-h-[46px] px-4 py-3 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 text-sm font-semibold flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Tahta Sürümünü İndir</span>
+                </a>
+              </div>
+            )}
+
             {/* Right Column: Live Interactive Dual-Preview Spotlight */}
+            {!staticSite && (
             <div className="lg:col-span-5 rounded-2xl bg-slate-900 text-white p-7 flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between text-xs text-slate-400">
@@ -330,6 +364,7 @@ export function LandingHub({
                 <span>Canlı Çift Ekran Denemesini Aç</span>
               </button>
             </div>
+            )}
           </div>
         </section>
 
