@@ -10,16 +10,15 @@ web filtresi gerekmez**. Tablet, tahtanın yerel ağdaki adresine bağlanır.
 
 ## Hangi dosyayı indireceğim?
 
-GitHub'da **Actions → "ETAP paketi"** iş akışının son başarılı çalışmasını açın,
-sayfanın altındaki **Artifacts** bölümünden `tahtabag-linux` dosyasını indirin.
-İçinden iki dosya çıkar:
+[Son sürüm sayfasını](https://github.com/harunsakrulu/Ak-ll-tahta/releases/latest) açın. GitHub'a giriş
+yapmak gerekmez. Sayfanın altındaki **Assets** bölümünden size uyan dosyayı indirin:
 
 | Dosya | Ne zaman |
 |---|---|
 | `tahtabag-<sürüm>-amd64.deb` | Tahtanın yönetici (etapadmin) şifresi biliniyorsa. Tüm kullanıcılar için kurulur. |
 | `tahtabag-<sürüm>-x64.tar.gz` | Yönetici şifresi yoksa. Sadece oturum açan kullanıcıya kurulur. |
 
-Dosyaları bir USB belleğe kopyalayıp tahtaya takın.
+Okul ağı indirmeyi engelliyorsa dosyayı evde indirip USB bellekle tahtaya taşıyın.
 
 ## Kurulum A: Yönetici şifresiyle (.deb, önerilen)
 
@@ -29,7 +28,7 @@ Dosyaları bir USB belleğe kopyalayıp tahtaya takın.
    **Terminalde Aç** deyin ve şunu yazın (şifre sorulursa yönetici şifresi):
 
    ```
-   sudo apt install ./tahtabag-1.0.0-amd64.deb
+   sudo apt install ./tahtabag-1.1.0-amd64.deb
    ```
 
    Öğretmen hesabının `sudo` yetkisi yoksa tahtada **etapadmin** hesabıyla oturum açıp aynı adımları yapın.
@@ -39,7 +38,7 @@ Dosyaları bir USB belleğe kopyalayıp tahtaya takın.
 
 1. USB bellekteki `.tar.gz` dosyasını tahtada **Ev** klasörüne kopyalayın
    (USB bellek üzerinde açmayın, orada çalıştırma izni olmaz).
-2. Dosyaya sağ tıklayıp **Buraya Çıkart** deyin. `tahtabag-1.0.0-x64` adında bir klasör oluşur.
+2. Dosyaya sağ tıklayıp **Buraya Çıkart** deyin. `tahtabag-1.1.0-x64` adında bir klasör oluşur.
 3. Bu klasörü açın, boş bir yere sağ tıklayıp **Terminalde Aç** deyin ve şunu yazın:
 
    ```
@@ -49,12 +48,16 @@ Dosyaları bir USB belleğe kopyalayıp tahtaya takın.
 4. Masaüstünde ve Uygulamalar menüsünde **TahtaBağ** simgesi çıkar. Bu kurulum sadece o
    kullanıcı hesabında görünür. Başka bir öğretmen hesabında da kullanılacaksa 3. adımı o hesapta tekrarlayın.
 
-Çıkarttığınız `tahtabag-1.0.0-x64` klasörünü kurulumdan sonra silebilirsiniz.
+Çıkarttığınız `tahtabag-1.1.0-x64` klasörünü kurulumdan sonra silebilirsiniz.
+
+**Güncelleme:** Yeni sürümü aynı adımlarla kurun. Açık olan TahtaBağ çizimleri kaydedip kapanır,
+oda kodu ve çizimler korunur.
 
 ## Derste kullanım
 
 1. Tahtada **TahtaBağ** simgesine dokunun. Tahta ekranı açılır ve ortada bir kart görünür:
-   QR kod, 6 haneli oda kodu ve tahtanın adresi (ör. `192.168.1.20:3000`).
+   QR kod, 6 haneli oda kodu ve tahtanın adresi (ör. `192.168.1.20:3000`). Tahtada eski çizimler varsa
+   QR ayrı bir pencerede çıkar ve tablet bağlanınca kendiliğinden kapanır (klavyede **Esc** de kapatır).
 2. iPad'i tahtayla **aynı Wi-Fi ağına** bağlayın. iPad'e bir şey kurmanız gerekmez.
 3. iPad'de **Kamera** uygulamasını açıp tahtadaki QR koda tutun, çıkan bağlantıya dokunun.
    Safari açılır ve iPad doğrudan tahtaya bağlanır.
@@ -71,7 +74,7 @@ Oda kodunu bilmek tek başına yetmez; sınıftaki biri kodu görüp bağlanamaz
   fotoğrafını çeken biri sonradan giremez. Tahtada kısa bir uyarı çıkar: "QR ile bağlandı".
   Bağlanan siz değilseniz uyarıdaki **Bu ben değilim, çıkar** düğmesine dokunun.
 - **Kodu elle yazan cihaz** bekletilir. Odadaki bir cihazda (tahta ya da iPad'iniz)
-  "Bağlanmak istiyor" kartı çıkar: **Kabul et** ya da **Reddet**. Tahtanın dokunmatiği
+  cihazın türüyle birlikte "Bağlanmak istiyor" kartı çıkar: **Kabul et** ya da **Reddet**. Tahtanın dokunmatiği
   çalışmıyorsa klavyede **Enter** kabul eder, **Esc** reddeder.
 - Bir kez kabul edilen iPad hatırlanır; ertesi gün yeniden onay istenmez.
 - Hatırlanan cihazları görmek ve çıkarmak için **QR Göster** penceresinin altındaki listeyi kullanın.
@@ -79,7 +82,9 @@ Oda kodunu bilmek tek başına yetmez; sınıftaki biri kodu görüp bağlanamaz
 
 Güncellemeden önce açılmış eski bir oda ilk açılışta bir kez yeni kodla değiştirilir.
 iPad'deki eski bağlantıyı silip yeni QR'ı okutun.
-Çizimler ve yüklenen dosyalar tahtada saklanır (7 gün kullanılmayan odalar silinir).
+Çizimler ve yüklenen dosyalar tahtada saklanır (120 gün kullanılmayan odalar silinir).
+
+PDF ya da kitap açtığınızda tahta defterindeki notlar silinmez; **Tahta** düğmesine basınca geri gelir.
 
 Kısayollar: **F11** tam ekran, **F5** yenile, **Ctrl+Q** kapat.
 
@@ -124,11 +129,11 @@ Bu durumda QR doğru okunsa bile sayfa açılmaz. Çözüm:
 1. Telefonunuzda **Kişisel Erişim Noktası / Hotspot**'u açın. İnternet paketi harcanmaz,
    cihazlar sadece birbirine bağlanır.
 2. Tahtayı ve iPad'i bu erişim noktasına bağlayın.
-3. Tahtada **F5**'e basın. Kartta yeni adres görünür; iPad'le QR'ı yeniden okutun.
+3. Birkaç saniye içinde QR penceresindeki adres kendiliğinden yenilenir; iPad'le QR'ı yeniden okutun.
 
 Ayrıca kontrol edin:
 - iPad ile tahta aynı ağda mı (biri "Okul", diğeri "Misafir" ağında olmasın)?
-- Tahtadaki adres `169.254...` ile başlıyorsa tahta ağa bağlı değildir.
+- Tahtada "Bu tahta bir ağa bağlı değil" uyarısı varsa önce tahtayı ağa bağlayın.
 
 ## Canlı belge kamerası (iPad kamerasını tahtaya yansıtma)
 
@@ -139,7 +144,8 @@ güvenli adres de sunar.
    satırındaki adresi (ör. `https://192.168.1.20:3443/...`) iPad Safari'sine yazın.
 2. Safari "Bu bağlantı gizli değil" uyarısı verir. Bu, sertifikanın tahtanın kendisi tarafından
    üretilmesindendir. **Ayrıntıları Göster → bu web sitesini ziyaret et** deyin.
-3. Belge kamerası artık açılır.
+3. Oda kodunu tahtadan onaylayıp üst menüden **Belge Kamerası**'na dokunun, kamera iznini verin.
+   Görüntü tahtaya gelir; **Kareyi Dondur ve Çiz** ile üzerine çizebilirsiniz.
 
 Tek dokunuşla fotoğraf çekip tahtaya gönderme (kamera simgesi) güvenli adres gerektirmez,
 normal adreste de çalışır.
@@ -151,8 +157,8 @@ fotoğraf gönderme ve PDF yükleme ile devam edin.
 ## Kaldırma
 
 - .deb ile kurulduysa: `sudo apt remove tahtabag`
-- kur.sh ile kurulduysa: `~/.local/share/tahtabag` klasörünü, `~/.local/share/applications/tahtabag.desktop`
-  ve masaüstündeki `tahtabag.desktop` dosyasını silin.
+- kur.sh ile kurulduysa: `~/.local/share/tahtabag` klasörünü, `~/.local/share/applications/tahtabag.desktop`,
+  `~/.config/autostart/tahtabag-flas.desktop` ve masaüstündeki `tahtabag.desktop` dosyasını silin.
 
 Odalar ve dosyalar `~/.config/TahtaBag/data` klasöründe durur.
 
@@ -202,4 +208,4 @@ ekrana düşen hatayı not edin:
   - `npm run desktop:start` uygulamayı geliştirme bilgisayarında Electron ile açar.
   - `npm run desktop:dist` `release/` klasörüne `.deb` ve `.tar.gz` üretir.
 - CI: `.github/workflows/etap-paketi.yml` her PR'da ve `main`'e her push'ta paketleri derleyip
-  Artifacts'e koyar. `v1.0.0` gibi bir etiket gönderildiğinde paketler GitHub Release'e de eklenir.
+  Artifacts'e koyar. `v1.1.0` gibi bir etiket gönderildiğinde paketler GitHub Release'e de eklenir.

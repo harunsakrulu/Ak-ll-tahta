@@ -19,7 +19,8 @@ KOKLER="${TAHTABAG_FLAS_KOKLER:-/media/$KULLANICI:/run/media/$KULLANICI:/media}"
 KILIT_KLASORU="${TAHTABAG_FLAS_KILIT_KLASORU:-${XDG_RUNTIME_DIR:-/tmp}}"
 if command -v flock >/dev/null 2>&1; then
   exec 9>"$KILIT_KLASORU/tahtabag-flas-$KULLANICI.lock" || exit 1
-  flock -n 9 || exit 0
+  # Güncellemede eski bekçinin kapanması birkaç saniye sürebilir; o kadar bekle.
+  flock -w 5 9 || exit 0
 fi
 
 # Takılı belleklerden birinin kökünde işaret dosyası var mı?
@@ -41,16 +42,17 @@ isaretli_flas_var() {
   return 1
 }
 
+# Not: başlatılan uygulama kilidi (9) devralmamalı; yoksa bekçi yeniden kurulunca çalışamaz.
 ONCEKI=0
 while :; do
   if isaretli_flas_var; then SIMDI=1; else SIMDI=0; fi
   if [ "$SIMDI" -eq 1 ] && [ "$ONCEKI" -eq 0 ]; then
     # Açıksa öne gelir ve QR'ı gösterir; kapalıysa açılır.
-    "$BASLAT" --flas-takildi >/dev/null 2>&1 &
+    "$BASLAT" --flas-takildi >/dev/null 2>&1 9>&- &
   elif [ "$SIMDI" -eq 0 ] && [ "$ONCEKI" -eq 1 ]; then
     # Açık değilse hiçbir şey olmaz (uygulama bu bayrakla kendiliğinden açılmaz).
-    "$BASLAT" --flas-cikarildi >/dev/null 2>&1 &
+    "$BASLAT" --flas-cikarildi >/dev/null 2>&1 9>&- &
   fi
   ONCEKI="$SIMDI"
-  sleep "$ARALIK"
+  sleep "$ARALIK" 9>&-
 done

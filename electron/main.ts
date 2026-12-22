@@ -21,6 +21,8 @@ app.setName('TahtaBag');
 // Sunucu modülü yüklenmeden önce ayarlanmalı: veriler kullanıcının kendi klasörüne yazılır.
 process.env.NODE_ENV = 'production';
 process.env.TAHTA_DATA_DIR ||= path.join(app.getPath('userData'), 'data');
+// Tatillerde ders notları ve tahtanın oda kodu silinmesin (sunucunun varsayılanı 7 gün).
+process.env.TAHTA_ROOM_TTL_DAYS ||= '120';
 
 let mainWindow: BrowserWindow | null = null;
 let server: ServerModule.RunningServer | null = null;
@@ -290,7 +292,8 @@ async function start(): Promise<void> {
   try {
     const { roomCode, ownerKey } = await ensureBoardRoom(server.port);
     // Anahtar sayfa açılınca adres çubuğundan silinip tarayıcı deposuna alınır.
-    startUrl = `${appOrigin}/?room=${roomCode}&role=board&key=${encodeURIComponent(ownerKey)}`;
+    // qr=1: tahtada eski çizimler olsa bile açılışta QR gösterilir.
+    startUrl = `${appOrigin}/?room=${roomCode}&role=board&qr=1&key=${encodeURIComponent(ownerKey)}`;
   } catch (err) {
     console.warn('Oda açılamadı, ana sayfa gösteriliyor:', err);
   }

@@ -48,7 +48,15 @@ type P2PMessage =
       append?: boolean;
     }
   | { type: 'file:chunk'; transferId: string; index: number; data: string }
-  | { type: 'file:end'; transferId: string };
+  | { type: 'file:end'; transferId: string }
+  /** Sent after a document's files: the page the tablet is on and everything drawn so far. */
+  | {
+      type: 'doc:sync';
+      docId: string;
+      pageCount: number;
+      currentPage: number;
+      strokesByPage: Record<number, Stroke[]>;
+    };
 
 const STORAGE_KEY = 'tahtabag_offline_whiteboard_v1';
 const CHUNK_CHAR_SIZE = 16000;
@@ -187,6 +195,9 @@ export function useOfflineP2P(role: PeerRole) {
   const undoStackRef = useRef<Record<number, Stroke[][]>>({});
   const redoStackRef = useRef<Record<number, Stroke[][]>>({});
   const [historyVersion, setHistoryVersion] = useState(0);
+
+  // The whiteboard's pages, kept while a book is open.
+  const notebookRef = useRef<Pick<OfflineSessionState, 'document' | 'currentPage' | 'strokesByPage'> | null>(null);
 
   const objectUrlsRef = useRef<string[]>([]);
   const incomingTransfersRef = useRef<
@@ -350,6 +361,19 @@ export function useOfflineP2P(role: PeerRole) {
           }));
           break;
 
+        case 'doc:sync':
+          setState((prev) =>
+            prev.document.id === msg.docId
+              ? {
+                  ...prev,
+                  document: { ...prev.document, pageCount: Math.max(prev.document.pageCount, msg.pageCount) },
+                  currentPage: msg.currentPage,
+                  strokesByPage: msg.strokesByPage,
+                }
+              : prev
+          );
+          break;
+
         case 'file:start':
           incomingTransfersRef.current.set(msg.transferId, {
             meta: msg,
@@ -472,6 +496,8 @@ export function useOfflineP2P(role: PeerRole) {
     setLocalSignalCode('');
     setP2pError(null);
   }, []);
+
+  const clearP2pError = useCallback(() => setP2pError(null), []);
 
   const watchConnection = useCallback((pc: RTCPeerConnection) => {
     pc.onconnectionstatechange = () => {
@@ -653,6 +679,24 @@ export function useOfflineP2P(role: PeerRole) {
     []
   );
 
+  // The board starts a received document empty on page 1, so tell it what the tablet shows now:
+  // pages turned and ink drawn before pairing or while the files were on their way.
+  const syncOpenDocument = useCallback(
+    (docId: string) => {
+      const s = stateRef.current;
+      if (s.document.id !== docId) return;
+      sendP2P({
+        type: 'doc:sync',
+        docId,
+        pageCount: s.document.pageCount,
+        currentPage: s.currentPage,
+        strokesByPage: s.strokesByPage,
+      });
+      sendP2P({ type: 'viewport:update', viewport: s.viewport });
+    },
+    [sendP2P]
+  );
+
   pushOpenDocumentRef.current = async (s: OfflineSessionState) => {
     const doc = s.document;
     try {
@@ -678,6 +722,8 @@ export function useOfflineP2P(role: PeerRole) {
           });
         }
       }
+      syncOpenDocument(doc.id);
+      sendP2P({ type: 'board-draw:toggle', enabled: s.boardCanDraw });
     } catch {
       setP2pError('Açık belge tahtaya gönderilemedi. Belgeyi yeniden seçebilirsiniz.');
     }
@@ -828,7 +874,31 @@ export function useOfflineP2P(role: PeerRole) {
 
   const setLocalDocument = useCallback(
     (document: RoomDocument, preserveStrokes = false) => {
+      const current = stateRef.current;
       if (!preserveStrokes) {
+        // Opening the whiteboard while it is already open must not wipe the notes on it.
+        if (document.kind === 'whiteboard' && current.document.kind === 'whiteboard') return;
+        if (current.document.kind === 'whiteboard') {
+          notebookRef.current = {
+            document: current.document,
+            currentPage: current.currentPage,
+            strokesByPage: current.strokesByPage,
+          };
+        } else if (document.kind === 'whiteboard' && notebookRef.current) {
+          // Back from a book: the notes come back as they were left.
+          const restored: OfflineSessionState = {
+            ...current,
+            ...notebookRef.current,
+            viewport: { ...current.viewport, zoom: 1, panX: 0, panY: 0 },
+          };
+          notebookRef.current = null;
+          undoStackRef.current = {};
+          redoStackRef.current = {};
+          setHistoryVersion((v) => v + 1);
+          setState(restored);
+          sendP2P({ type: 'full-state', state: restored });
+          return;
+        }
         undoStackRef.current = {};
         redoStackRef.current = {};
         setHistoryVersion((v) => v + 1);
@@ -836,9 +906,9 @@ export function useOfflineP2P(role: PeerRole) {
       setState((prev) => ({
         ...prev,
         document,
-        currentPage: 1,
+        currentPage: preserveStrokes ? Math.min(prev.currentPage, document.pageCount) : 1,
         strokesByPage: preserveStrokes ? prev.strokesByPage : { 1: [] },
-        viewport: { ...prev.viewport, zoom: 1, panX: 0, panY: 0 },
+        viewport: preserveStrokes ? prev.viewport : { ...prev.viewport, zoom: 1, panX: 0, panY: 0 },
       }));
       if (document.kind === 'whiteboard' || document.kind === 'sample-book') {
         sendP2P({ type: 'doc:meta', document, currentPage: 1, preserveStrokes });
@@ -895,6 +965,7 @@ export function useOfflineP2P(role: PeerRole) {
     p2pStatus,
     localSignalCode,
     p2pError,
+    clearP2pError,
     laser,
     transferProgress,
     canUndo,
@@ -905,6 +976,7 @@ export function useOfflineP2P(role: PeerRole) {
     acceptLocalAnswer,
     disconnectP2P,
     sendBlobOverP2P,
+    syncOpenDocument,
     startStroke,
     appendStrokePoints,
     deleteStroke,

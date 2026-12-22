@@ -40,16 +40,21 @@ export function AccessRequests({
     const onKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      if (e.repeat) return;
       if (e.key === 'Enter') {
+        // On a button of the card itself (reached with Tab), Enter presses that button, e.g. "Reddet".
+        if (target?.closest('[data-access-panel]')) return;
         e.preventDefault();
         onDecide(first.requestId, true);
       } else if (e.key === 'Escape') {
+        // The request comes first: a window that is open underneath stays open.
         e.preventDefault();
+        e.stopImmediatePropagation();
         onDecide(first.requestId, false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [keyboardShortcuts, first, onDecide]);
 
   useEffect(() => {
@@ -61,7 +66,7 @@ export function AccessRequests({
   if (requests.length === 0 && !qrJoinNotice) return null;
 
   return (
-    <div className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-2rem)] max-w-lg flex flex-col gap-3">
+    <div data-access-panel className="fixed top-4 left-1/2 -translate-x-1/2 z-[70] w-[calc(100%-2rem)] max-w-lg flex flex-col gap-3">
       {requests.map((req, index) => (
         <div
           key={req.requestId}

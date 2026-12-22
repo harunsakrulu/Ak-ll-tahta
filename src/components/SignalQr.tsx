@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import { Camera, X } from 'lucide-react';
+import { useEscape } from '../hooks/useEscape';
 
 /** Shows an offline pairing code as a QR code the other device can scan. */
 export function SignalQrCode({ value, label }: { value: string; label: string }) {
@@ -79,6 +80,7 @@ export function SignalQrScanner({
   onResult: (text: string) => void;
   onClose: () => void;
 }) {
+  useEscape(onClose);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [state, setState] = useState<ScanState>('starting');

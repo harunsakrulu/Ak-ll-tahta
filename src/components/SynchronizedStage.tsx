@@ -450,7 +450,7 @@ export function SynchronizedStage({
         offscreen.toBlob((blob) => resolve(blob), 'image/png');
       });
     };
-  }, [stageExportRef, effectiveAspectRatio, isDarkBg, mediaStream, document.kind, strokes]);
+  }, [stageExportRef, effectiveAspectRatio, isDarkBg, mediaStream, document.kind, activeImageUrl, strokes]);
 
   const flushPendingPoints = useCallback(() => {
     flushRafRef.current = null;

@@ -1,4 +1,4 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import JSZip from 'jszip';
 import {
   ArrowLeft,
@@ -29,6 +29,7 @@ import {
   X,
 } from 'lucide-react';
 import { useOfflineP2P } from '../hooks/useOfflineP2P';
+import { useEscape } from '../hooks/useEscape';
 import type { BoardBackground, DrawTool, PeerRole } from '../types/sync';
 import { SynchronizedStage } from './SynchronizedStage';
 import { SignalQrCode, SignalQrScanner } from './SignalQr';
@@ -92,6 +93,12 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
   const [notice, setNotice] = useState<string | null>(null);
   const [loadingFile, setLoadingFile] = useState(false);
 
+  useEscape(() => setShowLanModal(false), showLanModal);
+  // Paired: the window has nothing left to do and would only cover the page.
+  useEffect(() => {
+    if (p2p.p2pStatus === 'connected') setShowLanModal(false);
+  }, [p2p.p2pStatus]);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const stageExportRef = useRef<(() => Promise<Blob | null>) | null>(null);
 
@@ -145,6 +152,7 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
             aspectRatio: 0.707,
             isPdf: true,
           });
+          p2p.syncOpenDocument(docId);
         }
         showTempNotice('PDF kitap çevrimdışı olarak açıldı.');
         return;
@@ -209,6 +217,7 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
               pageIndex: i,
             });
           }
+          p2p.syncOpenDocument(docId);
         }
         showTempNotice(`${bookName} (${urls.length} sayfa) internetsiz olarak açıldı.`);
         return;
@@ -251,6 +260,7 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
             pageIndex: i,
           });
         }
+        p2p.syncOpenDocument(docId);
       }
       showTempNotice(`${urls.length} sayfa çevrimdışı olarak açıldı.`);
     } catch {
@@ -328,7 +338,7 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
 
       {/* Top Bar */}
       <header
-        className={`shrink-0 border-b px-4 py-2.5 flex items-center justify-between gap-3 overflow-x-auto no-scrollbar ${
+        className={`shrink-0 border-b px-4 py-2.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 ${
           isBoard
             ? 'bg-[#161C27] border-white/10 text-white'
             : 'bg-white border-slate-200 text-slate-900'
@@ -365,7 +375,7 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
 
         {/* Center Actions (Tablet) */}
         {!isBoard && (
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="order-last basis-full xl:order-none xl:basis-auto flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={loadingFile}
@@ -458,10 +468,13 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
       {(notice || p2p.transferProgress || p2p.p2pError) && (
         <div className="shrink-0 bg-slate-900 text-white px-4 py-2 text-xs flex items-center justify-between gap-3">
           <span>{p2p.transferProgress || notice || p2p.p2pError}</span>
-          {notice && (
+          {(notice || p2p.p2pError) && !p2p.transferProgress && (
             <button
               type="button"
-              onClick={() => setNotice(null)}
+              onClick={() => {
+                setNotice(null);
+                p2p.clearP2pError();
+              }}
               className="text-slate-300 hover:text-white underline shrink-0"
             >
               Kapat
@@ -504,7 +517,8 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
       {/* Bottom Drawing Toolbar for Tablet Offline Mode */}
       {!isBoard && (
         <footer className="shrink-0 bg-white border-t border-slate-200 px-3 py-2">
-          <div className="flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
+          <div className="flex items-center gap-2">
+          <div className="flex-1 min-w-0 flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
             <div className="flex items-center gap-1 shrink-0">
               {(
                 [
@@ -550,7 +564,7 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
                 </button>
 
                 {showShapesMenu && (
-                  <div className="fixed sm:absolute bottom-16 sm:bottom-13 left-3 sm:left-0 z-40 flex items-center gap-1 rounded-xl bg-white border border-slate-200 shadow-lg p-1.5">
+                  <div className="fixed bottom-16 left-3 sm:left-28 z-40 flex items-center gap-1 rounded-xl bg-white border border-slate-200 shadow-lg p-1.5">
                     {(
                       [
                         { id: 'arrow', icon: ArrowUpRight, title: 'Ok' },
@@ -706,8 +720,10 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
                   ))}
                 </div>
               )}
+            </div>
+          </div>
 
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   disabled={p2p.state.currentPage <= 1}
@@ -737,7 +753,6 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
                   </button>
                 )}
               </div>
-            </div>
           </div>
         </footer>
       )}
@@ -749,7 +764,7 @@ export function OfflineWorkspace({ initialRole, onExit }: OfflineWorkspaceProps)
           onClick={() => setShowLanModal(false)}
         >
           <div
-            className="w-full max-w-lg rounded-2xl bg-white text-slate-900 border border-slate-200 shadow-2xl p-6"
+            className="w-full max-w-lg max-h-full overflow-y-auto rounded-2xl bg-white text-slate-900 border border-slate-200 shadow-2xl p-6"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="flex items-start justify-between gap-4">

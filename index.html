@@ -21,7 +21,11 @@
     <link
       href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media = 'all'"
     />
+    <!-- media="print" keeps the font from blocking the page: school networks often drop requests to Google
+         without an answer, and the app would stay blank for half a minute. -->
   </head>
   <body class="bg-[#F4F6F8] text-slate-900 antialiased selection:bg-sky-100 selection:text-sky-900">
     <div id="root">

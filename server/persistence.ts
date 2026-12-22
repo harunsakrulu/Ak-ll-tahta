@@ -30,12 +30,16 @@ export type PersistedRoomState = Omit<
   'peers' | 'screenShareActive' | 'screenShareSenderId' | 'screenShareMode'
 >;
 
+/** The whiteboard's pages, kept while another document is open. */
+export type SavedNotebook = Pick<RoomState, 'document' | 'currentPage' | 'strokesByPage'>;
+
 export interface PersistedRoom {
   version: 1;
   roomCode: string;
   lastActivity: number;
   state: PersistedRoomState;
   files: PersistedFileMeta[];
+  notebook?: SavedNotebook;
   /** Owner key hash, Shortcut key and approved devices. Missing in rooms saved by older versions. */
   auth?: PersistedAuth;
 }
@@ -115,6 +119,10 @@ export class RoomStore {
       ) {
         console.warn(`Oda ${code} kaydı tanınmadı, yok sayılıyor.`);
         return null;
+      }
+      const notebook = parsed.notebook;
+      if (!notebook || typeof notebook.document !== 'object' || !notebook.document || !notebook.strokesByPage) {
+        delete parsed.notebook;
       }
       const files = Array.isArray(parsed.files) ? parsed.files : [];
       // Keep only files whose bytes are actually on disk.

@@ -3,7 +3,7 @@
 # Kullanım: arşivi açtığınız klasörde terminale  sh kur.sh  yazın.
 set -e
 KAYNAK="$(cd "$(dirname "$0")" && pwd)"
-HEDEF="$HOME/.local/share/tahtabag"
+HEDEF="${HOME:?HOME tanımlı değil}/.local/share/tahtabag"
 
 if [ ! -f "$KAYNAK/tahtabag" ]; then
   echo "Hata: tahtabag dosyası bulunamadı. kur.sh dosyasını arşivi açtığınız klasörde çalıştırın."
@@ -11,8 +11,24 @@ if [ ! -f "$KAYNAK/tahtabag" ]; then
 fi
 
 echo "TahtaBağ kuruluyor: $HEDEF"
-mkdir -p "$HEDEF"
-cp -R "$KAYNAK/." "$HEDEF/"
+
+# Eski flaş bekçisi yeni sürümün yerine çalışmaya devam etmesin.
+pkill -u "$(id -u)" -f "$HEDEF/tahtabag-flas-bekcisi.sh" 2>/dev/null || true
+
+if [ "$KAYNAK" != "$(readlink -f "$HEDEF" 2>/dev/null || true)" ]; then
+  # Açık TahtaBağ varsa çizimleri kaydedip kapansın (kapalıysa bir şey olmaz).
+  if pgrep -u "$(id -u)" -f "$HEDEF/tahtabag" >/dev/null 2>&1; then
+    echo "Açık olan TahtaBağ kapatılıyor..."
+    timeout 10 "$HEDEF/tahtabag-baslat.sh" --flas-cikarildi >/dev/null 2>&1 || true
+  fi
+  # Önce yan klasöre kopyala, sonra yer değiştir: yarım kalan kurulum çalışan sürümü bozmaz.
+  rm -rf "$HEDEF.yeni" "$HEDEF.eski"
+  mkdir -p "$HEDEF.yeni"
+  cp -R "$KAYNAK/." "$HEDEF.yeni/"
+  if [ -e "$HEDEF" ]; then mv "$HEDEF" "$HEDEF.eski"; fi
+  mv "$HEDEF.yeni" "$HEDEF"
+  rm -rf "$HEDEF.eski"
+fi
 chmod +x "$HEDEF/tahtabag" "$HEDEF/tahtabag-baslat.sh" "$HEDEF/tahtabag-flas-bekcisi.sh"
 
 KISAYOL="[Desktop Entry]

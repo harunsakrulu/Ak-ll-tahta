@@ -30,9 +30,12 @@ import {
   Undo2,
   Unlock,
   Upload,
+  Video,
+  VideoOff,
 } from 'lucide-react';
 import { useRoomSync } from '../hooks/useRoomSync';
 import { useWebRtcMirror } from '../hooks/useWebRtcMirror';
+import { tabletLabel } from '../lib/deviceLabel';
 import type { BoardBackground, DrawTool, RoomDocument, RtcSignalPayload } from '../types/sync';
 import { AccessGate, AccessRequests, DeviceList } from './AccessPanels';
 import { formatRoomCode, PairingModal } from './PairingModal';
@@ -40,6 +43,7 @@ import { SynchronizedStage } from './SynchronizedStage';
 import { ZBookModal } from './ZBookModal';
 
 const MAX_DOCUMENT_PAGES = 2000;
+const DEVICE_LABEL = tabletLabel();
 
 interface TabletWorkspaceProps {
   roomCode: string;
@@ -106,7 +110,7 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
   const sync = useRoomSync({
     roomCode,
     role: 'tablet',
-    deviceLabel: 'Apple Tablet (iPad)',
+    deviceLabel: DEVICE_LABEL,
     onRtcSignal: (senderId, signal) => {
       rtcSignalHandlerRef.current?.(senderId, signal).catch((err) => {
         console.warn('WebRTC signal handling failed:', err);
@@ -579,7 +583,7 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
       <header
         className={`shrink-0 bg-white border-b border-slate-200 flex items-center justify-between gap-2 ${
           compact ? 'px-3 py-2' : 'px-4 py-2.5'
-        } overflow-x-auto no-scrollbar`}
+        } ${compact ? 'overflow-x-auto no-scrollbar' : 'flex-wrap'}`}
       >
         <div className="flex items-center gap-2.5 shrink-0">
           {onExit && (
@@ -620,7 +624,7 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
         </div>
 
         {/* Center Document & Mirroring Actions */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className={`flex items-center gap-1.5 ${compact ? 'shrink-0' : 'order-last basis-full flex-wrap'}`}>
           <button
             type="button"
             disabled={uploading}
@@ -721,6 +725,22 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
               >
                 <Camera className="w-4 h-4" />
                 <span>Sayfa Çek</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() =>
+                  rtc.activeMode === 'camera' ? rtc.stopLocalShare() : void rtc.startCameraShare()
+                }
+                title="Tabletin kamerasını canlı olarak tahtaya yansıt"
+                className={`min-h-[40px] px-3 py-1.5 rounded-lg text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 border transition-colors ${
+                  rtc.activeMode === 'camera'
+                    ? 'bg-rose-600 text-white border-rose-600 hover:bg-rose-700'
+                    : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                }`}
+              >
+                {rtc.activeMode === 'camera' ? <VideoOff className="w-4 h-4" /> : <Video className="w-4 h-4" />}
+                <span>{rtc.activeMode === 'camera' ? 'Kamerayı Kapat' : 'Belge Kamerası'}</span>
               </button>
 
               {!activeMediaStream && (
@@ -880,7 +900,9 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
 
       {/* Ergonomic Bottom Apple Pencil & Classroom Dock */}
       <footer className="shrink-0 bg-white border-t border-slate-200 px-3 py-2">
-        <div className="flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
+        <div className="flex items-center gap-2">
+        {/* The tools scroll sideways on narrow tablets; page navigation always stays on screen. */}
+        <div className="flex-1 min-w-0 flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
           {/* Drawing Tools */}
           <div className="flex items-center gap-1 shrink-0">
             <ToolButton
@@ -934,7 +956,7 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
               </ToolButton>
 
               {showShapesMenu && (
-                <div className="fixed sm:absolute bottom-16 sm:bottom-13 left-3 sm:left-0 z-40 flex items-center gap-1 rounded-xl bg-white border border-slate-200 shadow-lg p-1.5">
+                <div className="fixed bottom-16 left-3 sm:left-28 z-40 flex items-center gap-1 rounded-xl bg-white border border-slate-200 shadow-lg p-1.5">
                   {(
                     [
                       { id: 'arrow', icon: ArrowUpRight, title: 'Ok' },
@@ -1089,7 +1111,7 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
 
           <div className="h-6 w-px bg-slate-200 shrink-0" />
 
-          {/* Whiteboard Paper Style OR Page Navigation + Zoom */}
+          {/* Whiteboard Paper Style */}
           <div className="flex items-center gap-1.5 shrink-0">
             {state?.document.kind === 'whiteboard' && !rtc.localStream && !compact && (
               <div className="flex items-center gap-0.5 p-0.5 rounded-lg bg-slate-100">
@@ -1116,9 +1138,11 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
                 ))}
               </div>
             )}
+          </div>
+        </div>
 
             {state && (
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
                 <button
                   type="button"
                   disabled={state.currentPage <= 1}
@@ -1152,7 +1176,6 @@ export function TabletWorkspace({ roomCode, compact = false, onExit }: TabletWor
                 )}
               </div>
             )}
-          </div>
         </div>
       </footer>
 
